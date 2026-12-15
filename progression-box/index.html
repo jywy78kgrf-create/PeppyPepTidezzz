@@ -43,6 +43,7 @@
   label.chk{flex-direction:row;align-items:center;gap:6px;color:var(--ink);font-size:13px}
   select,input[type=number]{background:var(--bg);color:var(--ink);border:1px solid var(--line);border-radius:4px;padding:6px}
   input[type=range]{accent-color:var(--accent)}
+  select:disabled,input:disabled{opacity:.4}
   button{background:var(--panel2);color:var(--ink);border:1px solid var(--line);border-radius:4px;padding:8px 14px;cursor:pointer;font-weight:600}
   button:hover{border-color:var(--accent)}
   button.primary{background:var(--accent);color:#1a1209;border-color:var(--accent)}
@@ -87,7 +88,10 @@
       <label>Swing <input type="range" id="swing" min="0" max="100" value="0"></label>
       <label>Humanize <input type="range" id="humanize" min="0" max="100" value="20"></label>
       <label>Velocity <input type="range" id="velocity" min="30" max="127" value="100"></label>
-    </div><div id="patDesc"></div></fieldset>
+      <label class="chk"><input type="checkbox" id="push" checked> Pushes &amp; approach chords</label>
+      <label class="chk"><input type="checkbox" id="fills" checked> Church runs at phrase ends (gospel)</label>
+    </div><div id="patDesc"></div>
+    <p class="help">Motown, Stax and Gospel styles model documented playing approaches (see STYLE_NOTES.md). They are not transcriptions of specific records.</p></fieldset>
 
     <fieldset><legend>Voicing</legend><div class="grid">
       <label>Style <select id="voicing">
@@ -241,47 +245,84 @@ const LIB=[
 ];
 
 /* ---------------- Rhythm patterns ----------------
-   Each pattern repeats every 4 beats from the start of each chord.
-   c = whole chord, a = arpeggio note index, bass n: r=root 5=fifth 8=octave */
+   Each pattern repeats every `len` (default 4) beats from the start of each chord.
+   Chord-part events:  k: 'c' (both hands) | 'rh' | 'lh'   a: arpeggio index into rh
+     grace: semitones — grace note slid/hammered into the chord's 3rd just before the hit
+     fe: "from end" — placed fe beats before the chord ends (pushes, approaches, walks)
+     next: play the NEXT chord's voicing (anticipation; next downbeat is then skipped)
+     appr: play the next chord a half step low (gospel/soul slide-in chord)
+     opt:'push' — only when "Pushes & approaches" is on
+   Bass n: r 3 5 6 b7 8 | appr (half step under next root) | w1 w2 (diatonic walk-up into next root) */
 const P=(t,d,v,extra)=>Object.assign({t,d,v},extra||{});
+const F=(fe,d,v,extra)=>Object.assign({fe,d,v},extra||{});
+const JAMERSON=[P(0,.7,106,{n:'r'}),P(.75,.2,58,{n:'r'}),P(1.5,.4,88,{n:'8'}),P(2,.45,94,{n:'5'}),P(2.75,.2,62,{n:'6'}),P(3,.45,90,{n:'3'}),F(.5,.45,98,{n:'appr'})];
+const DUNN=[P(0,1.3,108,{n:'r'}),P(1.75,.2,60,{n:'r'}),P(2,.9,96,{n:'r'}),P(3,.4,88,{n:'5'}),P(3.5,.4,84,{n:'b7'})];
 const PATTERNS={
- pad:{name:'Whole notes (pad)',desc:'Sustained chords, one per bar. Ballads, pads, songwriting sketch.',
+ /* ---- MOTOWN (Detroit) ---- */
+ motownPound:{group:'Motown',voicing:'motownPiano',name:'Funk Brothers piano pound',
+   desc:'Octave-topped right-hand triads on every quarter (lift on 2 & 4), left-hand root octaves on 1 & 3, optional push into the next bar. Bass: Jamerson-style — ghosted 16ths, 6ths and 3rds, chromatic approach into the next root.',
+   c:[P(0,.55,88,{k:'rh'}),P(1,.55,104,{k:'rh'}),P(2,.55,90,{k:'rh'}),P(3,.55,104,{k:'rh'}),P(0,1.8,92,{k:'lh'}),P(2,1.8,84,{k:'lh'}),
+      F(.5,1,100,{k:'rh',next:true,opt:'push'})], b:JAMERSON},
+ motownGuitar:{group:'Motown',voicing:'guitar',name:'Backbeat guitar chops',
+   desc:'High three-string triads chopped short on 2 & 4 with a muted 16th pickup — the guitar doubling the snare. Bass: Jamerson-style.',
+   c:[P(1,.12,112,{k:'rh'}),P(3,.12,112,{k:'rh'}),P(3.75,.06,42,{k:'rh'})], b:JAMERSON},
+ motownBallad:{group:'Motown',voicing:'motownPiano',name:'Motown ballad (12/8)',
+   desc:'Triplet right-hand triads with octave on top over left-hand root octaves; bass anchors 1 and 3 and approaches chromatically.',
+   c:[...Array.from({length:12},(_,k)=>P(k/3,.3,k%3?66:(k%6?88:100),{k:'rh'})),P(0,1.9,90,{k:'lh'}),P(2,1.9,82,{k:'lh'})],
+   b:[P(0,1.9,102,{n:'r'}),P(2,1.3,92,{n:'5'}),F(1/3,.3,88,{n:'appr'})]},
+ /* ---- STAX (Memphis) ---- */
+ staxCropper:{group:'Stax',voicing:'dyad',name:'Cropper double-stops',
+   desc:'Guitar dyads (3rd + root above, a 6th apart) on 2 & 4 with a hammer-on from the 2nd into the 3rd, light ghost on the "and" of 3. Bass: Duck Dunn-style pocket — root-heavy with space.',
+   c:[P(1,.3,104,{grace:2}),P(2.5,.12,58),P(3,.3,104,{grace:2})], b:DUNN},
+ staxOrgan:{group:'Stax',voicing:'organ',name:'Booker T. organ comp',
+   desc:'Sustained mid-register organ triads: short-long Charleston re-strike (1, then the "and" of 2 held). Bass: Dunn-style pocket.',
+   c:[P(0,1.3,96),P(1.5,2.4,88)], b:DUNN},
+ staxHorns:{group:'Stax',voicing:'horns',name:'Memphis Horns punches',
+   desc:'Tight close-position horn stabs (bari on the root) on 1, the "and" of 3 and a held 4, pushing into the next bar. Bass: Dunn-style pocket.',
+   c:[P(0,.3,116),P(2.5,.25,100),P(3,.45,112),F(.5,.6,108,{next:true,opt:'push'})], b:DUNN},
+ /* ---- GOSPEL (church) ---- */
+ gospelBallad:{group:'Gospel',voicing:'gospel',fill:true,name:'Church ballad piano (12/8)',
+   desc:'Rootless upper-structure voicings (6/9, 3-7-9-13, m9, IV/V) in triplets over left-hand octaves; grace slide b3→3 on each downbeat; half-step slide-in chord before each change; church run at phrase ends. Bass walks up diatonically.',
+   c:[...Array.from({length:12},(_,k)=>P(k/3,.3,k%3?64:(k%6?84:98),{k:'rh',grace:k===0?1:0})),P(0,1.9,92,{k:'lh'}),P(2,1.9,84,{k:'lh'}),
+      F(1/3,.3,92,{k:'rh',appr:true,opt:'push'})],
+   b:[P(0,1.9,102,{n:'r'}),P(2,.9,90,{n:'5'}),F(1,.3,84,{n:'w2'}),F(1/3,.3,90,{n:'w1'})]},
+ gospelShout:{group:'Gospel',voicing:'gospel',fill:true,name:'Shout / praise break',
+   desc:'Left-hand octaves on 1 & 3, right-hand chords on 2 & 4 with triplet pickups (shuffle feel built in). Octave-thumping bass with a walk-up into each change; church run at phrase ends.',
+   c:[P(0,.6,104,{k:'lh'}),P(2,.6,98,{k:'lh'}),P(1,.55,110,{k:'rh',grace:1}),P(5/3,.3,78,{k:'rh'}),P(3,.55,110,{k:'rh'}),P(11/3,.3,82,{k:'rh'})],
+   b:[0,1,2,3].flatMap(b=>[P(b,.6,b%2?90:106,{n:'r'}),P(b+2/3,.3,78,{n:'8'})]).concat([F(1,.6,94,{n:'w2'}),F(1/3,.3,96,{n:'w1'})])},
+ gospelOrgan:{group:'Gospel',voicing:'gospel',fill:true,name:'Church organ pad + walk-up',
+   desc:'Held upper-structure chord re-struck on the "and" of 2, slide-in approach chord before each change, bass walking up into the next root.',
+   c:[P(0,1.45,90,{k:'rh'}),P(1.5,1.9,80,{k:'rh'}),F(.5,.45,86,{k:'rh',appr:true,opt:'push'})],
+   b:[P(0,2.9,100,{n:'r'}),F(1,.45,86,{n:'w2'}),F(.5,.45,92,{n:'w1'})]},
+ /* ---- GENERIC ---- */
+ pad:{group:'Generic',name:'Whole notes (pad)',desc:'Sustained chords, one per bar.',
    c:[P(0,4,90)], b:[P(0,4,95,{n:'r'})]},
- half:{name:'Half notes',desc:'Two hits per bar.',
+ half:{group:'Generic',name:'Half notes',desc:'Two hits per bar.',
    c:[P(0,1.95,95),P(2,1.95,82)], b:[P(0,1.95,95,{n:'r'}),P(2,1.95,85,{n:'5'})]},
- quarters:{name:'Quarter-note piano',desc:'Steady quarters with a lift on 2 and 4 — the Motown piano feel.',
+ quarters:{group:'Generic',name:'Quarter notes',desc:'Steady quarters with a lift on 2 and 4.',
    c:[P(0,.8,92),P(1,.8,100),P(2,.8,88),P(3,.8,100)], b:[P(0,1.9,100,{n:'r'}),P(2,1.9,92,{n:'5'})]},
- eighths:{name:'Eighth-note pump (pop/rock)',desc:'Driving straight eighths.',
+ eighths:{group:'Generic',name:'Eighth-note pump (pop/rock)',desc:'Driving straight eighths.',
    c:[0,.5,1,1.5,2,2.5,3,3.5].map((t,i)=>P(t,.42,i%2?78:(i%4?92:104))), b:[0,.5,1,1.5,2,2.5,3,3.5].map((t,i)=>P(t,.42,i%2?80:100,{n:'r'}))},
- tresillo:{name:'Pop 3-3-2 syncopation',desc:'The dotted-quarter push behind most contemporary pop.',
+ tresillo:{group:'Generic',name:'Pop 3-3-2 syncopation',desc:'The dotted-quarter push behind most contemporary pop.',
    c:[P(0,1.4,104),P(1.5,1.4,94),P(3,.9,98)], b:[P(0,1.4,104,{n:'r'}),P(1.5,1.4,94,{n:'r'}),P(3,.9,96,{n:'5'})]},
- charleston:{name:'Charleston',desc:'Hit on 1, push on the "and" of 2.',
+ charleston:{group:'Generic',name:'Charleston',desc:'Hit on 1, push on the "and" of 2.',
    c:[P(0,1.3,104),P(1.5,2.4,92)], b:[P(0,1.9,100,{n:'r'}),P(2,1.9,90,{n:'5'})]},
- motown:{name:'Motown 4-on-the-floor + bass walk',desc:'Quarter-note chords, moving melodic bass with octave and fifth pickups.',
-   c:[P(0,.6,86),P(1,.6,104),P(2,.6,86),P(3,.6,104)],
-   b:[P(0,.9,104,{n:'r'}),P(1.5,.45,80,{n:'8'}),P(2,.9,98,{n:'5'}),P(3,.45,84,{n:'r'}),P(3.5,.45,88,{n:'5'})]},
- stax:{name:'Stax backbeat stabs (2 & 4)',desc:'Short, punchy chord stabs on the backbeat; bass carries the downbeat. Southern-soul horn/organ feel.',
-   c:[P(1,.35,112),P(3,.35,112)], b:[P(0,1.3,104,{n:'r'}),P(1.5,.4,84,{n:'r'}),P(2,.9,96,{n:'5'}),P(3.5,.4,86,{n:'8'})]},
- offbeat:{name:'Offbeat skank',desc:'Chords on every "and". Ska/reggae/early soul guitar comp.',
+ offbeat:{group:'Generic',name:'Offbeat skank',desc:'Chords on every "and".',
    c:[.5,1.5,2.5,3.5].map(t=>P(t,.3,100)), b:[P(0,.9,100,{n:'r'}),P(2,.9,94,{n:'5'})]},
- ballad128:{name:'12/8 soul ballad triplets',desc:'Triplet chord pulse with accented beats — 60s soul and doo-wop ballads.',
-   c:Array.from({length:12},(_,k)=>P(k/3,.3,k%3?70:(k%6?92:104))), b:[P(0,1.9,100,{n:'r'}),P(2,1.3,90,{n:'5'}),P(10/3,.6,80,{n:'8'})]},
- shuffle:{name:'Gospel shuffle',desc:'Triplet-swung bass on the beat, chord answers on 2 and 4 with pickups.',
-   c:[P(1,.55,104),P(5/3,.3,74),P(3,.55,104),P(11/3,.3,78)],
-   b:[P(0,.6,104,{n:'r'}),P(2/3,.3,78,{n:'r'}),P(2,.6,96,{n:'5'}),P(8/3,.3,80,{n:'8'})]},
- neosoul:{name:'Neo-soul pushes',desc:'Laid-back 16th anticipations. Pair with swing 30–50%.',
+ neosoul:{group:'Generic',name:'Neo-soul pushes',desc:'Laid-back 16th anticipations. Pair with swing 30–50%.',
    c:[P(0,1.2,98),P(1.75,.6,86),P(2.5,.9,94),P(3.75,.24,80)], b:[P(0,1.5,100,{n:'r'}),P(1.75,.5,84,{n:'r'}),P(3,.7,88,{n:'5'})]},
- disco:{name:'Disco offbeat / octave bass',desc:'Offbeat chords over octave-jumping bass.',
+ disco:{group:'Generic',name:'Disco offbeat / octave bass',desc:'Offbeat chords over octave-jumping bass.',
    c:[.5,1.5,2.5,3.5].map(t=>P(t,.35,98)), b:[0,.5,1,1.5,2,2.5,3,3.5].map((t,i)=>P(t,.4,i%2?86:102,{n:i%2?'8':'r'}))},
- arpUp:{name:'Arpeggio up (8ths)',desc:'Chord tones rising in eighths over a held bass.',
+ arpUp:{group:'Generic',name:'Arpeggio up (8ths)',desc:'Chord tones rising in eighths over a held bass.',
    c:[0,1,2,3,0,1,2,3].map((a,i)=>P(i/2,.48,i%2?80:96,{a})), b:[P(0,4,92,{n:'r'})]},
- arpUD:{name:'Arpeggio up/down (16ths)',desc:'Rolling 16th arpeggio.',
+ arpUD:{group:'Generic',name:'Arpeggio up/down (16ths)',desc:'Rolling 16th arpeggio.',
    c:[0,1,2,3,4,3,2,1,0,1,2,3,4,3,2,1].map((a,i)=>P(i/4,.24,i%4?74:94,{a})), b:[P(0,4,92,{n:'r'})]},
- broken:{name:'Broken ballad (piano)',desc:'Low root, then 8th-note broken chord — piano ballad left/right hand.',
+ broken:{group:'Generic',name:'Broken ballad (piano)',desc:'Low root, then 8th-note broken chord.',
    c:[0,1,2,3,2,1,2].map((a,i)=>P(.5+i/2,.9,i%2?70:84,{a})), b:[P(0,4,96,{n:'r'})]},
 };
 
 /* ---------------- Voicing ---------------- */
+const rootPcOf=(c,keyPc)=>((keyPc+c.semis)%12+12)%12;
 function closeFrom(pcs,startIdx,startNote){
   const out=[startNote]; let last=startNote;
   for(let k=1;k<pcs.length;k++){
@@ -291,37 +332,68 @@ function closeFrom(pcs,startIdx,startNote){
   return out;
 }
 function nearestCost(a,b){let s=0;for(const x of a){let m=99;for(const y of b)m=Math.min(m,Math.abs(x-y));s+=m;}return s;}
-function voice(chord,keyPc,prev,style,center){
-  const root=((keyPc+chord.semis)%12+12)%12;
-  const pcs=[];for(const i of chord.intervals){const pc=(root+i)%12;if(!pcs.includes(pc))pcs.push(pc);}
-  if(style==='root'){
-    let base=root+12*Math.round((center-6-root)/12);
-    return chord.intervals.map(i=>base+i);
-  }
+// smoothest close voicing of the given intervals (root optional) near `center`
+function voiceIv(root,ivs,prev,center){
+  const pcs=[];for(const i of ivs){const pc=(root+i)%12;if(!pcs.includes(pc))pcs.push(pc);}
   let best=null,bestCost=1e9;
-  for(let r=0;r<pcs.length;r++){
-    for(let oct=2;oct<=7;oct++){
-      const start=pcs[r]+12*oct;
-      const v=closeFrom(pcs,r,start);
-      const mean=v.reduce((a,b)=>a+b,0)/v.length;
-      if(v[0]<center-10||v[v.length-1]>center+14)continue;
-      let cost=Math.abs(mean-center)*(prev?0.35:1);
-      if(prev)cost+=nearestCost(v,prev)+nearestCost(prev,v);
-      if(cost<bestCost){bestCost=cost;best=v;}
-    }
+  for(let r=0;r<pcs.length;r++)for(let oct=2;oct<=7;oct++){
+    const v=closeFrom(pcs,r,pcs[r]+12*oct);
+    if(v[0]<center-10||v[v.length-1]>center+14)continue;
+    const mean=v.reduce((a,b)=>a+b,0)/v.length;
+    let cost=Math.abs(mean-center)*(prev?0.35:1);
+    if(prev)cost+=nearestCost(v,prev)+nearestCost(prev,v);
+    if(cost<bestCost){bestCost=cost;best=v;}
   }
-  if(!best)best=closeFrom(pcs,0,root+12*Math.round((center-root)/12));
+  return best||closeFrom(pcs,0,pcs[0]+12*Math.round((center-pcs[0])/12));
+}
+function voice(chord,keyPc,prev,style,center){
+  const root=rootPcOf(chord,keyPc);
+  if(style==='root'){const base=root+12*Math.round((center-6-root)/12);return chord.intervals.map(i=>base+i);}
+  const best=voiceIv(root,chord.intervals,prev,center);
   if(style==='open'){
     const v=best.slice();
-    if(v.length>=4){const i=v.length-2;v[i]-=12;}else if(v.length===3){v[1]+=12;}
+    if(v.length>=4)v[v.length-2]-=12;else if(v.length===3)v[1]+=12;
     return v.sort((a,b)=>a-b);
   }
   return best;
 }
-function bassNote(chord,keyPc){
-  const root=((keyPc+chord.semis)%12+12)%12;
-  return 40+((root-4+12)%12); // E2..D#3 (Pro Tools C3 = MIDI 60 convention: ~E1..D#2)
+const thirdOf=c=>c.intervals.includes(4)?4:c.intervals.includes(3)?3:null;
+// basic triad (+ dominant/diminished 7th) — Motown/Stax players mostly comped triads
+function triadIvs(c){
+  const iv=c.intervals, th=thirdOf(c)??(iv.includes(5)?5:2), fi=iv.includes(6)?6:iv.includes(8)?8:7;
+  const r=[0,th,fi];
+  if(iv.includes(10)&&(th===4||fi===6))r.push(10);
+  if(iv.includes(9)&&fi===6)r.push(9);
+  return r;
 }
+// gospel rootless upper structures (left hand plays the root)
+function gospelIvs(c){
+  const s=c.sfx, iv=c.intervals;
+  if(s==='°'||s==='°7')return[0,3,6,9];
+  if(s==='ø7')return[3,6,10,12];
+  if(s==='+')return[4,8,10,14];
+  if(s==='11'&&!c.minor)return[10,14,17,21];          // IV/V — the "eleven" chord
+  if(s==='sus4'||s==='7sus4')return[5,10,14,19];
+  if(thirdOf(c)===3)return[3,7,10,14];                 // minor → m9
+  if(iv.includes(10))return[4,10,14,21];               // dominant → 3-7-9-13
+  if(iv.includes(11))return[4,7,11,14];                // maj7 → maj9
+  return[4,7,9,14];                                    // major → 6/9
+}
+const lhOct=root=>{const r=36+root;return[r,r+12];};    // C2..B2 + octave
+function styleVoice(kind,c,keyPc,prev,center){
+  const root=rootPcOf(c,keyPc);
+  if(kind==='motownPiano'){const rh=voiceIv(root,triadIvs(c).slice(0,3),prev&&prev.slice(0,3),center+4);return{rh:[...rh,rh[0]+12],lh:lhOct(root)};}
+  if(kind==='guitar')return{rh:voiceIv(root,triadIvs(c).slice(0,3),prev,center+10),lh:[]};
+  if(kind==='dyad'){
+    const tpc=(root+(thirdOf(c)??5))%12; const t=64+((tpc-4+12)%12);
+    return{rh:[t,t+((root-tpc+12)%12||12)],lh:[]};
+  }
+  if(kind==='organ')return{rh:voiceIv(root,triadIvs(c),prev,center+2),lh:[]};
+  if(kind==='horns')return{rh:voiceIv(root,triadIvs(c),prev,center+4),lh:[lhOct(root)[1]]};
+  if(kind==='gospel')return{rh:voiceIv(root,gospelIvs(c),prev,center+5),lh:lhOct(root)};
+  throw new Error('unknown voicing '+kind);
+}
+function bassNote(chord,keyPc){return 40+((rootPcOf(chord,keyPc)-4+12)%12);} // E..D# in the bass register
 
 /* ---------------- Sequence build ---------------- */
 function rng(seed){return()=>{seed|=0;seed=seed+0x6D2B79F5|0;let t=Math.imul(seed^seed>>>15,1|seed);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296;};}
@@ -331,40 +403,86 @@ function swingT(t,sw){
   if(Math.abs(f-.25)<1e-6||Math.abs(f-.75)<1e-6)return t+sw/12;
   return t;
 }
+const RUN=[14,12,9,7,3,4]; // church run: descending major pentatonic with the b3→3 blue slide, as 16th triplets
 function build(state){
   const {chords,keyPc,pattern,style,register,bassOn,bassDouble,swing,humanize,vel,chCh,bassCh}=state;
-  const pat=PATTERNS[pattern]; const R=rng(1234);
-  const notes=[]; const markers=[]; let pos=0; let prev=null;
-  const center=62+register; const vScale=vel/100;
+  const pat=PATTERNS[pattern], len=pat.len||4, R=rng(1234), N=chords.length;
+  const notes=[],markers=[]; const center=62+register, vScale=vel/100;
   const hv=v=>Math.max(1,Math.min(127,Math.round(v*vScale+(R()-.5)*humanize*24)));
   const ht=t=>Math.max(0,t+(R()-.5)*humanize*0.04);
+  const scale=[0,2,4,5,7,9,11].map(x=>(x+keyPc)%12);
+  const stepBelow=(n,k)=>{let m=n;while(k>0){m--;if(scale.includes((m%12+12)%12))k--;}return m;};
+  const ok=e=>!e.opt||(e.opt==='push'&&state.push);
+  // voicings
+  const V=[];let prev=null;
+  for(const c of chords){
+    const vo=pat.voicing?styleVoice(pat.voicing,c,keyPc,prev,center):{rh:voice(c,keyPc,prev,style,center),lh:[]};
+    V.push(vo);prev=vo.rh;
+  }
+  const pushes=pat.c.some(e=>e.fe!==undefined&&e.next&&ok(e));
+  let pos=0;
   chords.forEach((c,ci)=>{
-    const v=voice(c,keyPc,prev,style,center); prev=v;
-    const bn=bassNote(c,keyPc);
+    const nx=(ci+1)%N, vo=V[ci], vn=V[nx], root=rootPcOf(c,keyPc);
+    const bn=bassNote(c,keyPc), nbn=bassNote(chords[nx],keyPc);
+    const fill=state.fills&&pat.fill&&(ci%4===3||ci===N-1)&&c.dur>=2;
+    const cEnd=fill?[]:pat.c.filter(e=>e.fe!==undefined&&ok(e)&&e.fe<=c.dur);
+    const bEnd=(pat.b||[]).filter(e=>e.fe!==undefined&&e.fe<=c.dur);
+    const cZone=fill?1:Math.max(0,...cEnd.map(e=>e.fe)), bZone=Math.max(0,...bEnd.map(e=>e.fe));
+    // was this chord's downbeat already played as an anticipation from the previous chord?
+    const prevC=chords[(ci-1+N)%N], pushedIn=pushes&&ci>0&&!(state.fills&&pat.fill&&((ci-1)%4===3)&&prevC.dur>=2);
     markers.push({t:pos,idx:ci,name:chordName(c,keyPc)});
-    for(let cyc=0;cyc<c.dur;cyc+=4){
+    const chordEv=(e,t,d)=>{
+      const st=pos+swingT(t,swing), src=e.next?vn:vo;
+      if(e.next&&nx===0)d=Math.min(d,c.dur-t);
+      if(e.a!==undefined){const a=src.rh;notes.push({t:ht(st),d,n:a[e.a%a.length]+12*Math.floor(e.a/a.length),v:hv(e.v),ch:chCh,ci});return;}
+      let list=e.appr?vn.rh.map(n=>n-1):e.k==='lh'?src.lh:e.k==='rh'?src.rh:[...src.rh,...src.lh];
+      let gTarget=null;
+      if(e.grace){
+        const cc=e.next?chords[nx]:c, th=thirdOf(cc);
+        if(th!==null){const pc=(rootPcOf(cc,keyPc)+th)%12;gTarget=list.find(n=>n%12===pc)??null;}
+        if(gTarget!==null&&st-0.08>=0)notes.push({t:ht(st-0.08),d:0.07,n:gTarget-e.grace,v:hv(e.v*0.75),ch:chCh,ci});
+      }
+      for(const n of list)notes.push({t:ht(st),d,n,v:hv(e.v),ch:chCh,ci});
+      if(bassDouble&&!pat.voicing&&!e.k)notes.push({t:ht(st),d,n:list[0]-(((list[0]-bn)%12+12)%12||12),v:hv(e.v),ch:chCh,ci});
+    };
+    const bassEv=(e,t,d)=>{
+      const th=thirdOf(c)??4;
+      const n={r:bn,'3':bn+th,'5':bn+7,'6':bn+9,b7:bn+10,'8':bn+12,appr:nbn-1,w1:stepBelow(nbn,1),w2:stepBelow(nbn,2)}[e.n];
+      notes.push({t:ht(pos+swingT(t,swing)),d,n,v:hv(e.v),ch:bassCh,ci,bass:true});
+    };
+    for(let cyc=0;cyc<c.dur;cyc+=len){
       for(const e of pat.c){
-        const t=cyc+e.t; if(t>=c.dur-1e-6)continue;
-        const d=Math.min(e.d,c.dur-t);
-        const st=pos+swingT(t,swing);
-        if(e.a!==undefined){
-          const n=v[e.a%v.length]+12*Math.floor(e.a/v.length);
-          notes.push({t:ht(st),d,n,v:hv(e.v),ch:chCh,ci});
-        }else{
-          for(const n of v)notes.push({t:ht(st),d,n,v:hv(e.v),ch:chCh,ci});
-          if(bassDouble)notes.push({t:ht(st),d,n:v[0]-(((v[0]-bn)%12+12)%12||12),v:hv(e.v),ch:chCh,ci});
-        }
+        if(e.fe!==undefined)continue;
+        const t=cyc+e.t; if(t>=c.dur-cZone-1e-6)continue;
+        if(pushedIn&&t<1e-6&&e.k!=='lh')continue;
+        chordEv(e,t,Math.min(e.d,c.dur-cZone-t));
       }
       if(bassOn)for(const e of pat.b){
-        const t=cyc+e.t; if(t>=c.dur-1e-6)continue;
-        const d=Math.min(e.d,c.dur-t);
-        const n=bn+(e.n==='5'?7:e.n==='8'?12:0);
-        notes.push({t:ht(pos+swingT(t,swing)),d,n,v:hv(e.v),ch:bassCh,ci,bass:true});
+        if(e.fe!==undefined)continue;
+        const t=cyc+e.t; if(t>=c.dur-bZone-1e-6)continue;
+        bassEv(e,t,Math.min(e.d,c.dur-bZone-t));
       }
+    }
+    for(const e of cEnd)chordEv(e,c.dur-e.fe,e.d);
+    if(bassOn)for(const e of bEnd)bassEv(e,c.dur-e.fe,e.d);
+    if(fill){
+      let base=keyPc+60+register; if(base<64)base+=12;
+      RUN.forEach((x,i)=>notes.push({t:ht(pos+c.dur-1+i/6),d:i<5?.15:.2,n:base+x,v:hv([96,84,88,80,74,92][i]),ch:chCh,ci}));
+      const ln=lhOct(root); notes.push({t:ht(pos+c.dur-1),d:.9,n:ln[0],v:hv(90),ch:chCh,ci});
     }
     pos+=c.dur;
   });
-  return {notes,markers,len:pos};
+  const by=new Map();
+  for(const x of notes){const k=x.ch*128+x.n;if(!by.has(k))by.set(k,[]);by.get(k).push(x);}
+  for(const arr of by.values()){
+    arr.sort((p,q)=>p.t-q.t);
+    for(let i=arr.length-1;i>0;i--)if(arr[i].t-arr[i-1].t<0.02){arr[i-1].v=Math.max(arr[i-1].v,arr[i].v);arr[i-1].d=Math.max(arr[i-1].d,arr[i].d);arr[i].dup=true;arr.splice(i,1);}
+    for(let i=0;i<arr.length;i++){
+      const nxt=i+1<arr.length?arr[i+1].t:arr[0].t+pos; // wrap: loop playback / repeated export
+      arr[i].d=Math.max(0.03,Math.min(arr[i].d,(nxt-arr[i].t)*0.97));
+    }
+  }
+  return {notes:notes.filter(x=>!x.dup),markers,len:pos};
 }
 // messages sorted by beat: offs before ons at equal beat
 function toMessages(seq){
@@ -541,11 +659,13 @@ function emitRange(from,to,now){
 }
 
 /* ---------------- UI state ---------------- */
-const state={chords:[],keyPc:0,pattern:'quarters',style:'led',register:0,bassOn:true,bassDouble:false,swing:0,humanize:.2,vel:100,chCh:0,bassCh:1,bpm:96};
+const state={push:true,fills:true,chords:[],keyPc:0,pattern:'motownPound',style:'led',register:0,bassOn:true,bassDouble:false,swing:0,humanize:.2,vel:100,chCh:0,bassCh:1,bpm:96};
 let current={name:'',eg:'',src:''};
 function fillSelects(){
   for(const [k,pc] of KEYS){const o=document.createElement('option');o.value=pc;o.textContent=k;$('key').appendChild(o);}
-  for(const [id,p] of Object.entries(PATTERNS)){const o=document.createElement('option');o.value=id;o.textContent=p.name;$('pattern').appendChild(o);}
+  const groups={};for(const [id,p] of Object.entries(PATTERNS)){
+    if(!groups[p.group]){groups[p.group]=document.createElement('optgroup');groups[p.group].label=p.group+(p.group==='Generic'?'':' style');$('pattern').appendChild(groups[p.group]);}
+    const o=document.createElement('option');o.value=id;o.textContent=p.name;groups[p.group].appendChild(o);}
   for(const sel of [$('chCh'),$('bassCh')])for(let i=0;i<16;i++){const o=document.createElement('option');o.value=i;o.textContent=i+1;sel.appendChild(o);}
 }
 function renderLib(){
@@ -575,13 +695,17 @@ function applySrc(src){
   rebuild(); return true;
 }
 function readControls(){
+  if(!PATTERNS[$('pattern').value])$('pattern').value={motown:'motownPound',stax:'staxHorns',ballad128:'motownBallad',shuffle:'gospelShout'}[$('pattern').value]||'motownPound';
   state.keyPc=+$('key').value; state.pattern=$('pattern').value; state.style=$('voicing').value;
   state.register=+$('register').value; state.bassOn=$('bassOn').checked; state.bassDouble=$('bassDouble').checked;
   state.swing=$('swing').value/100; state.humanize=$('humanize').value/100; state.vel=+$('velocity').value;
   state.chCh=+$('chCh').value; state.bassCh=+$('bassCh').value; state.bpm=Math.max(30,Math.min(300,+$('bpm').value||96));
-  $('patDesc').textContent=PATTERNS[state.pattern].desc;
+  state.push=$('push').checked; state.fills=$('fills').checked;
+  const pt=PATTERNS[state.pattern];
+  $('patDesc').textContent=pt.desc+(pt.voicing?'  — Voicing is set by this style.':'');
+  $('voicing').disabled=!!pt.voicing; $('bassDouble').disabled=!!pt.voicing;
   const save={}; for(const id of ['key','pattern','voicing','register','swing','humanize','velocity','chCh','bassCh','bpm','repeats'])save[id]=$(id).value;
-  for(const id of ['bassOn','bassDouble','loop','preview'])save[id]=$(id).checked;
+  for(const id of ['bassOn','bassDouble','loop','preview','push','fills'])save[id]=$(id).checked;
   save.custom=$('custom').value; save.cur=current;
   localStorage.setItem('pb_state',JSON.stringify(save));
 }
@@ -625,13 +749,13 @@ function exportMidi(){
 fillSelects();
 (function restore(){
   let s=null;try{s=JSON.parse(localStorage.getItem('pb_state')||'null');}catch(e){}
-  $('pattern').value='quarters'; $('bassCh').value='1';
+  $('pattern').value='motownPound'; $('bassCh').value='1';
   if(s){for(const [k,v] of Object.entries(s)){const el=$(k);if(!el)continue;if(typeof v==='boolean')el.checked=v;else if(k!=='custom'&&k!=='cur')el.value=v;}}
   if(s&&s.cur&&s.cur.name){loadProg(s.cur.name,s.custom||s.cur.src,s.cur.eg);}
   else{const [n,r,e]=LIB[1][1][2];loadProg(n,r,e);}
   renderLib();
 })();
-for(const id of ['key','pattern','voicing','register','bassOn','bassDouble','swing','humanize','velocity','chCh','bassCh','bpm','repeats','loop','preview'])
+for(const id of ['key','pattern','voicing','register','bassOn','bassDouble','swing','humanize','velocity','chCh','bassCh','bpm','repeats','loop','preview','push','fills'])
   $(id).addEventListener('input',rebuild);
 $('search').addEventListener('input',renderLib);
 $('applyCustom').onclick=()=>{if(applySrc($('custom').value)){if(current.src!==$('custom').value){current={name:'Custom',src:$('custom').value,eg:''};$('pName').textContent='Custom';$('pEg').textContent='';renderLib();}}};

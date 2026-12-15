@@ -1,5 +1,7 @@
 # Progression Box
 
+**Styles:** Motown (Funk Brothers piano, backbeat guitar, 12/8 ballad, Jamerson-style bass), Stax (Cropper double-stops, Booker T. organ, Memphis Horns, Dunn-style bass), Gospel (rootless upper structures, grace slides, approach chords, walk-ups, church runs), plus generic patterns. See [STYLE_NOTES.md](STYLE_NOTES.md) for what each one models and what's missing.
+
 Classic chord progressions (contemporary pop, 60s soul/Motown/Stax, doo-wop, gospel, neo-soul, blues, jazz moves) → MIDI for Pro Tools.
 
 Single file, no install: open `index.html` in **Chrome or Edge** (Safari has no Web MIDI).
