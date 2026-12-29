@@ -230,17 +230,20 @@ def test_mark_live_unmatched_leg_held_at_open_price(tmp_path, monkeypatch):
     assert pos.current_value == pytest.approx(-110.0 + 500.0)
 
 
-def test_mark_live_av_error_falls_back_to_historical(tmp_path, monkeypatch):
+def test_mark_live_av_error_configured_holds_last_mark(tmp_path, monkeypatch):
+    """AV configured but hiccuping (rate limit) must NOT re-price a live-opened
+    position off the months-old store — that vintage mismatch produced phantom
+    marks. The position HOLDS its last mark; a non-live snapshot is recorded."""
     monkeypatch.setattr(httpx, "get", _fake_get({"Note": "rate limited"}))
     pb, store = _open_real_position(tmp_path)
+    before = pb.positions()[0].current_value
 
     out = pb.mark_live(AlphaVantage(key="k"), store=store, when=_OPEN_TS)
     assert out["live"] is False
     assert "rate limited" in out["reason"]
-    v_fallback = pb.positions()[0].current_value
-    # fallback must equal a direct historical mark off the latest chain
-    pb.mark(store)
-    assert pb.positions()[0].current_value == pytest.approx(v_fallback)
+    assert out.get("held_last_mark") is True
+    # held at its last mark — never re-priced off the stale store
+    assert pb.positions()[0].current_value == before
     # and the snapshot recorded is an EOD (non-live) point
     assert pb.history() and pb.history()[-1]["live"] is False
 

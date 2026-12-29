@@ -150,12 +150,14 @@ def test_live_chain_empty_on_av_error(monkeypatch):
 @pytest.mark.parametrize("strategy", ["long_call", "short_straddle",
                                       "bull_put_spread", "covered_call"])
 def test_open_then_mark_same_source_no_phantom_pnl(tmp_path, monkeypatch, strategy):
-    from optdesk.strategies.library import STRATEGIES
+    from optdesk.strategies import library
 
     monkeypatch.setattr(httpx, "get", _router())
     av = AlphaVantage(key="k")
     chain = live_chain(av, "SPY", asof=_ASOF)
-    spec = STRATEGIES[strategy](chain, _UNDERLYING, {})
+    # look the builder up on the module: short_straddle is no longer in the
+    # STRATEGIES registry (banned from research/trading) but is still built
+    spec = getattr(library, strategy)(chain, _UNDERLYING, {})
     assert spec is not None, f"{strategy} should build from a liquid live chain"
 
     pb = PaperBroker(state_dir=tmp_path, starting_cash=100_000.0)

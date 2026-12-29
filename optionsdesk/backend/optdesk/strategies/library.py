@@ -508,6 +508,5 @@ STRATEGIES: dict[str, Builder] = {
     "long_put": long_put,
     "covered_call": covered_call,
     "calendar_call": calendar_call,
-    "short_straddle": short_straddle,
     "long_strangle": long_strangle,
 }

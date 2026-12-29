@@ -36,7 +36,7 @@ from optdesk.contracts import (
 )
 from optdesk.quant.greeks import bs_price, greeks, implied_vol
 from optdesk.quant.pricing import CONTRACT_MULTIPLIER, spec_payoff_at_expiry
-from optdesk.strategies.library import STRATEGIES
+from optdesk.strategies.library import STRATEGIES, short_straddle
 from optdesk.strategies.suggester import StrategySuggester
 
 C, P = OptionType.CALL, OptionType.PUT
@@ -340,7 +340,9 @@ class TestBuilders:
     def test_all_builders_sane(self):
         chain = rich_chain()
         built = 0
-        for name, builder in STRATEGIES.items():
+        # short_straddle is banned from the registry but still built and tested
+        builders = {**STRATEGIES, "short_straddle": short_straddle}
+        for name, builder in builders.items():
             spec = builder(chain, 100.0, {})
             assert spec is not None, f"{name} failed to build on a rich chain"
             built += 1
@@ -349,7 +351,14 @@ class TestBuilders:
             assert spec.max_profit >= 0.0 or spec.max_profit == float("inf")
             for leg in spec.legs:
                 assert leg.strike != 72.5, f"{name} picked an unquotable strike"
-        assert built == 9
+        assert built == len(builders) == 9
+
+    def test_short_straddle_is_not_registered(self):
+        """Banned after it lost money in the forward test: research never
+        sweeps it and the autopilot can't trade it. The builder stays in the
+        library (and is tested here) — re-register it to bring it back."""
+        assert "short_straddle" not in STRATEGIES
+        assert len(STRATEGIES) == 8
 
     def test_bull_put_max_loss_matches_payoff_extreme(self):
         chain = rich_chain()
@@ -378,7 +387,7 @@ class TestBuilders:
         """POP must equal P(inside the breakeven band), not the 0.5-weighted
         average of the one-sided tails (which overstates it by ~(1-P)/2)."""
         chain = rich_chain()
-        spec = STRATEGIES["short_straddle"](chain, 100.0, {})
+        spec = short_straddle(chain, 100.0, {})
         from optdesk.strategies.library import _pop_from_d2, effective_iv
         legs = {l.kind: l for l in spec.legs}
         credit = spec.meta["net_premium"] / CONTRACT_MULTIPLIER

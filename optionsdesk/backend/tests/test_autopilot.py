@@ -98,8 +98,8 @@ def bad_learn(strategy, tickers, start, end):
 
 
 def make_pilot(tmp_path: Path, broker: FakeBroker, learn=good_learn,
-               cfg: AutoConfig | None = None) -> AutoPilot:
-    store = FakeStore()
+               cfg: AutoConfig | None = None, store=None, now_fn=None) -> AutoPilot:
+    store = store or FakeStore()
     # opens now come from a LIVE chain provider (not the historical store);
     # the fake feeds the store's own chain through that seam so the trade
     # cycle behaves as before without any real Alpha Vantage traffic.
@@ -111,7 +111,7 @@ def make_pilot(tmp_path: Path, broker: FakeBroker, learn=good_learn,
         av_factory=lambda: None,
         learn_fn=learn,
         live_chain_fn=lambda tk: store.chain(tk, store.trading_dates(tk)[-1]),
-        now_fn=lambda: datetime(2026, 7, 1, 14, 0, 0),
+        now_fn=now_fn or (lambda: datetime(2026, 7, 1, 14, 0, 0)),
     )
 
 
@@ -555,3 +555,203 @@ def test_trade_tick_opens_promoted_without_waiting_on_research(tmp_path):
     assert pilot._state["promoted"], "good_learn should have promoted one"
     pilot.tick()                        # trade cycle fires on its own
     assert broker.opened_specs, "trade tick should open from the promoted config"
+
+
+# --------------------------------------------------------------------------- #
+# Guardrails (Dec 2026): after research promoted two long-put configs at the
+# bottom of a correction, they filled all 5 slots and lost 3.5% in the rally.
+#   1. concentration cap per strategy
+#   2. must also have made money BEFORE the holdout (search's OOS fold)
+#   3. weekly re-test of each promoted config on its own tickers; fail = bench
+# --------------------------------------------------------------------------- #
+class FakeStore3(FakeStore):
+    """Three tickers in different sectors (so only the strategy cap binds)."""
+
+    def tickers(self):
+        return ["AAA", "BBB", "CCC"]
+
+    @property
+    def universe(self):
+        import pandas as pd
+        return pd.DataFrame({"ticker": ["AAA", "BBB", "CCC"],
+                             "sector": ["Tech", "Energy", "Health"]})
+
+
+def _cfg(**kw) -> AutoConfig:
+    return AutoConfig(research_interval_hr=0, trade_interval_min=0, **kw)
+
+
+def test_cap_zero_means_no_cap(tmp_path):
+    broker = FakeBroker()
+    pilot = make_pilot(tmp_path, broker, cfg=_cfg(max_opens_per_cycle=3,
+                                                  max_open_per_strategy=0),
+                       store=FakeStore3())
+    pilot.enable()
+    pilot.run_research_batch()
+    pilot.run_trade_cycle()
+    assert len(broker.opened_specs) == 3        # baseline: nothing else binds
+
+
+def test_one_strategy_cannot_fill_every_slot(tmp_path):
+    broker = FakeBroker()
+    pilot = make_pilot(tmp_path, broker, cfg=_cfg(max_opens_per_cycle=3),
+                       store=FakeStore3())
+    pilot.enable()
+    entry = pilot.run_research_batch()
+    assert entry["tickers"] == ["AAA", "BBB", "CCC"]
+    pilot.run_trade_cycle()
+    pilot.run_trade_cycle()                     # later cycles stay capped too
+    assert len(broker.opened_specs) == 2        # default cap: 2 per strategy
+    assert {s.name for s, _ in broker.opened_specs} == {entry["strategy"]}
+
+
+def test_capped_strategy_leaves_room_for_the_next(tmp_path):
+    broker = FakeBroker()
+    pilot = make_pilot(tmp_path, broker, cfg=_cfg(max_opens_per_cycle=3,
+                                                  max_open_per_strategy=1))
+    pilot.enable()
+    first = pilot.run_research_batch()
+    second = pilot.run_research_batch()
+    assert first["strategy"] != second["strategy"]
+    pilot.run_trade_cycle()
+    opened = sorted((s.ticker, s.name) for s, _ in broker.opened_specs)
+    assert opened == sorted([("AAA", first["strategy"]), ("BBB", second["strategy"])])
+
+
+def test_cap_counts_positions_already_open(tmp_path):
+    from optdesk.strategies.library import STRATEGIES
+    broker = FakeBroker()
+    first_strategy = sorted(STRATEGIES)[0]      # what research promotes first
+    for tk in ("XXX", "YYY"):
+        broker._positions.append(PaperPosition(
+            ticker=tk, spec_name=first_strategy, opened=datetime(2026, 6, 1),
+            legs=[], cost_basis=100.0, current_value=100.0, upnl=0.0, status="OPEN"))
+    pilot = make_pilot(tmp_path, broker)
+    pilot.enable()
+    assert pilot.run_research_batch()["strategy"] == first_strategy
+    pilot.run_trade_cycle()
+    assert broker.opened_specs == []            # already 2 of that strategy open
+
+
+def _learn_with_oos(oos_return):
+    def learn(strategy, tickers, start, end):
+        out = good_learn(strategy, tickers, start, end)
+        out["best"] = {"total_return": oos_return}  # the search's OOS fold
+        return out
+    return learn
+
+
+def test_promotion_requires_profit_before_the_holdout(tmp_path):
+    pilot = make_pilot(tmp_path, FakeBroker(), learn=_learn_with_oos(-0.02))
+    pilot.enable()
+    assert pilot.run_research_batch() is None   # great holdout, lost money before it
+    assert pilot.status()["promoted"] == []
+    assert any("NOT promoted (oos_return=-0.0200)" in e["detail"]
+               for e in pilot.activity())
+
+
+def test_promotion_when_profitable_before_and_in_holdout(tmp_path):
+    pilot = make_pilot(tmp_path, FakeBroker(), learn=_learn_with_oos(0.03))
+    pilot.enable()
+    assert pilot.run_research_batch() is not None
+
+
+def test_pre_holdout_gate_can_be_switched_off(tmp_path):
+    pilot = make_pilot(tmp_path, FakeBroker(), learn=_learn_with_oos(-0.02),
+                       cfg=_cfg(require_positive_oos_return=False))
+    pilot.enable()
+    assert pilot.run_research_batch() is not None
+
+
+class Clock:
+    def __init__(self):
+        self.now = datetime(2026, 7, 1, 14, 0, 0)   # a Wednesday, market open
+
+    def __call__(self):
+        return self.now
+
+    def days(self, n):
+        self.now = datetime(2026, 7, 1, 14, 0, 0) + timedelta(days=n)
+
+
+def test_failed_weekly_retest_benches_config_but_keeps_managing(tmp_path):
+    broker, clock = FakeBroker(), Clock()
+    verdicts = iter([good_learn, bad_learn, bad_learn])
+    seen = []
+
+    def learn(strategy, tickers, start, end):
+        seen.append((strategy, tuple(tickers)))
+        return next(verdicts)(strategy, tickers, start, end)
+
+    pilot = make_pilot(tmp_path, broker, learn=learn, now_fn=clock)
+    pilot.enable()
+    entry = pilot.run_research_batch()          # Jul 1: promoted
+    pilot.run_trade_cycle()
+    assert len(broker.opened_specs) == 2
+    clock.days(2)
+    assert pilot.run_research_batch() is None   # Jul 3: normal sweep batch, another strategy
+    assert pilot.status()["promoted"][0]["active"] is True   # untouched by it
+    assert seen[1][0] != entry["strategy"]
+    clock.days(8)
+    assert pilot.run_research_batch() is None   # Jul 9: due -> re-test on its own tickers
+    assert seen[2] == (entry["strategy"], tuple(entry["tickers"]))
+    p = pilot.status()["promoted"][0]
+    assert p["id"] == entry["id"] and p["active"] is False
+    assert any(e["kind"] == "demote" and "failed its weekly re-test" in e["detail"]
+               for e in pilot.activity())
+    assert pilot.research_status()["batches_done"] == 2      # re-tests don't move the sweep
+    pilot.run_trade_cycle()
+    assert len(broker.opened_specs) == 2        # benched: nothing new opens...
+    assert pilot.status()["managed_positions"] == 2   # ...but its positions stay managed
+
+
+def test_passing_retest_refreshes_config_in_place(tmp_path):
+    clock = Clock()
+
+    def learn(strategy, tickers, start, end):
+        out = good_learn(strategy, tickers, start, end)
+        if clock.now.day > 5:                   # the re-test sees fresher data
+            out["holdout"] = {"score": 0.9, "summary": {"total_return": 0.02}}
+            out["best_params"] = {"short_delta": 0.25}
+        return out
+
+    pilot = make_pilot(tmp_path, FakeBroker(), learn=learn, now_fn=clock)
+    pilot.enable()
+    entry = pilot.run_research_batch()
+    clock.days(8)
+    again = pilot.run_research_batch()
+    assert again["id"] == entry["id"] and again["active"] is True
+    assert again["holdout_score"] == 0.9 and again["params"] == {"short_delta": 0.25}
+    assert again["last_retest"] == clock.now.isoformat()
+    assert len(pilot.status()["promoted"]) == 1
+    # the next slot goes back to the sweep: one re-test per config per week
+    assert pilot.run_research_batch()["strategy"] != entry["strategy"]
+
+
+def test_retest_days_zero_disables_retests(tmp_path):
+    clock = Clock()
+    pilot = make_pilot(tmp_path, FakeBroker(), now_fn=clock, cfg=_cfg(retest_days=0))
+    pilot.enable()
+    entry = pilot.run_research_batch()
+    clock.days(30)
+    assert pilot.run_research_batch()["strategy"] != entry["strategy"]
+
+
+def test_benched_config_never_crowds_out_a_new_promotion(tmp_path):
+    clock = Clock()
+    learns = iter([
+        good_learn,                              # Jul 1: A promoted (score 1.2)
+        bad_learn,                               # Jul 9: A's re-test fails -> benched
+        lambda *a: {"best_params": {}, "holdout": {"score": 0.5,
+                                                   "summary": {"total_return": 0.01}}},
+    ])
+    pilot = make_pilot(tmp_path, FakeBroker(), now_fn=clock, cfg=_cfg(max_promoted=1),
+                       learn=lambda *a: next(learns)(*a))
+    pilot.enable()
+    a = pilot.run_research_batch()
+    clock.days(8)
+    pilot.run_research_batch()
+    b = pilot.run_research_batch()               # B scores lower than benched A
+    promoted = pilot.status()["promoted"]
+    assert [p["id"] for p in promoted] == [b["id"]] and promoted[0]["active"]
+    assert a["id"] != b["id"]
