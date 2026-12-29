@@ -519,3 +519,55 @@ def test_main_flags_a_run_that_writes_nothing(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr("optdesk.live.alpha_vantage.AlphaVantage", lambda **kw: fake)
     assert R.main(["--end", "2026-07-07", "--sleep", "0"]) == 1
     assert "NOTHING WAS WRITTEN" in capsys.readouterr().out
+
+
+# --------------------------------------------------------------------------- #
+# History backfill (the live-rules screen's 2019-2020 SPY/IWM/QQQ run)
+# --------------------------------------------------------------------------- #
+EARLY_DAYS = ["2026-06-24", "2026-06-25", "2026-06-26"]
+PRE_START = ["2025-08-04", "2025-08-05"]          # within a year before the start
+
+
+class BackfillAV(FakeAV):
+    """Daily prices reach back before the stored history."""
+
+    def daily(self, symbol, outputsize="compact"):
+        all_days = PRE_START + EARLY_DAYS + OLD_DAYS + self.days
+        return pd.DataFrame({
+            "date": [date.fromisoformat(d) for d in all_days],
+            "open": 255.0, "high": 262.0, "low": 254.0,
+            "close": [240.0 + i for i in range(len(all_days))],
+            "volume": 2_000_000,
+        })
+
+
+def test_backfill_adds_earlier_chain_days_and_prices(tmp_path):
+    dirs = _write_store(tmp_path)
+    av = BackfillAV()
+    s = _run(av, dirs, start=date(2026, 6, 24))
+    assert [d for _, d in av.calls] == EARLY_DAYS + NEW_DAYS   # stored days skipped
+    assert _dates(dirs) == EARLY_DAYS + OLD_DAYS + NEW_DAYS
+    eq = pd.read_parquet(dirs[1] / "IBM.parquet")
+    # a year of earlier bars (for the 200-day average) + the new ones, in order
+    assert list(eq["date"]) == PRE_START + EARLY_DAYS + OLD_DAYS + NEW_DAYS
+    assert s["equity_rows"] == len(PRE_START) + len(EARLY_DAYS) + len(NEW_DAYS)
+    old = eq.set_index("date").loc[OLD_DAYS, "close"].tolist()
+    assert old == [250.0] * 3                                   # stored rows untouched
+
+
+def test_nightly_top_up_never_backfills_prices(tmp_path):
+    dirs = _write_store(tmp_path)
+    _run(BackfillAV(), dirs)                                    # no --start
+    eq = pd.read_parquet(dirs[1] / "IBM.parquet")
+    assert list(eq["date"]) == OLD_DAYS + NEW_DAYS
+
+
+def test_existing_only_never_seeds_a_new_ticker(tmp_path):
+    chains, equity, universe = _write_store(tmp_path)
+    av = BackfillAV()
+    s = R.refresh(av, ["IBM", "QQQ"], start=date(2026, 6, 24), existing_only=True,
+                  end=date(2026, 7, 7), chains_dir=chains, equity_dir=equity,
+                  universe_dir=universe, sleep=0.0, sleeper=lambda s: None,
+                  log=lambda m: None)
+    assert "QQQ" in s["skipped"] and not (chains / "QQQ.parquet").exists()
+    assert {sym for sym, _ in av.calls} == {"IBM"}

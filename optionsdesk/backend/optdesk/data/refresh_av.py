@@ -366,11 +366,14 @@ def append_chain(path: Path, new: pd.DataFrame) -> int:
     return len(days)
 
 
-def append_equity(path: Path, daily: pd.DataFrame, end: Optional[date] = None) -> int:
+def append_equity(path: Path, daily: pd.DataFrame, end: Optional[date] = None,
+                  backfill_from: Optional[date] = None) -> int:
     """Extend a ticker's equity OHLCV file with the daily bars after its last
     date, up to ``end`` (never today's still-forming bar); returns rows added.
-    Equity files are small, so a plain rewrite. ``adj_close`` mirrors
-    ``close`` on new rows (nothing in the desk reads it)."""
+    With ``backfill_from``, also add the bars from that date up to the file's
+    FIRST date (a history backfill needs the earlier prices too). Equity files
+    are small, so a plain rewrite. ``adj_close`` mirrors ``close`` on new rows
+    (nothing in the desk reads it)."""
     new = pd.DataFrame({
         "date": pd.to_datetime(daily["date"]),
         "open": pd.to_numeric(daily.get("open"), errors="coerce"),
@@ -386,13 +389,18 @@ def append_equity(path: Path, daily: pd.DataFrame, end: Optional[date] = None) -
     if old is not None and not old.empty:
         od = pd.to_datetime(old["date"], errors="coerce")
         if pd.notna(od.max()):
-            new = new[new["date"] > od.max()]
+            keep = new["date"] > od.max()
+            if backfill_from is not None:
+                keep |= ((new["date"] >= pd.Timestamp(backfill_from))
+                         & (new["date"] < od.min()))
+            new = new[keep]
     if new.empty:
         return 0
     new = new.assign(date=new["date"].dt.strftime("%Y-%m-%d")).reindex(columns=EQUITY_COLS)
     if old is not None and not old.empty:
         old = old.assign(date=pd.to_datetime(old["date"], errors="coerce").dt.strftime("%Y-%m-%d"))
-        out = pd.concat([old, new], ignore_index=True)
+        out = (pd.concat([old, new], ignore_index=True)
+               .sort_values("date", kind="stable").reset_index(drop=True))
     else:
         out = new.reset_index(drop=True)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -561,7 +569,7 @@ def refresh(av, tickers: list[str], *, start: Optional[date] = None,
             equity_dir: Path = EQUITY_DIR, universe_dir: Path = UNIVERSE_DIR,
             equity: bool = True, log: Log = _log, sleeper: Sleeper = time.sleep,
             max_failed_days: int = 20, max_dead_tickers: int = 5,
-            max_empty_tickers: int = 5) -> dict:
+            max_empty_tickers: int = 5, existing_only: bool = False) -> dict:
     """Fill each ticker's chain store through ``end`` (default: yesterday, the
     last complete session) and extend its equity file.
 
@@ -573,7 +581,12 @@ def refresh(av, tickers: list[str], *, start: Optional[date] = None,
     loses at most that many. Stops early (FatalAVError) on a dead key/plan or
     an outage: ``max_failed_days`` chain days failing in a row,
     ``max_dead_tickers`` tickers in a row with no daily prices, or
-    ``max_empty_tickers`` tickers in a row with no option data at all."""
+    ``max_empty_tickers`` tickers in a row with no option data at all.
+
+    A ``start`` before a ticker's stored history is a backfill: its equity
+    file also gets the daily bars from a year before ``start`` (so 200-day
+    averages exist from ``start`` on). ``existing_only`` never seeds a ticker
+    that has no chain file yet."""
     every = max(1, int(every))
     end = end or (date.today() - timedelta(days=1))
     pace = Pacer(sleep, sleeper)
@@ -595,6 +608,10 @@ def refresh(av, tickers: list[str], *, start: Optional[date] = None,
             have = existing_days(path)
             if have:
                 summary["latest"][tk] = max(have)
+            if existing_only and not have:
+                log(f"{tag}: not in the chain store (--existing-only). skipped")
+                summary["skipped"].append(tk)
+                continue
             first = _first_day(have, start, fill_from)
             if first is None:
                 log(f"{tag}: no chain file yet; pass --start to seed it. skipped")
@@ -641,7 +658,9 @@ def refresh(av, tickers: list[str], *, start: Optional[date] = None,
                 streak["empty"] = 0
             summary["gaps"] += [f"{tk} {d}" for d in res["missed"]]
 
-            eq_rows = (append_equity(Path(equity_dir) / f"{tk}.parquet", daily, end)
+            eq_rows = (append_equity(Path(equity_dir) / f"{tk}.parquet", daily, end,
+                                     backfill_from=(start - timedelta(days=366)
+                                                    if start is not None else None))
                        if equity else 0)
             summary["days"] += res["days"]
             summary["rows"] += res["rows"]
@@ -704,6 +723,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--sleep", type=float, default=1.0,
                     help="min seconds between API calls (1.0 = at most 60/min)")
     ap.add_argument("--no-equity", action="store_true", help="don't extend the equity store")
+    ap.add_argument("--existing-only", action="store_true",
+                    help="only tickers already in the chain store (never seed a new one)")
     ap.add_argument("--dry-run", action="store_true", help="print the plan; no API calls")
     args = ap.parse_args(argv)
 
@@ -714,6 +735,13 @@ def main(argv: Optional[list[str]] = None) -> int:
     end = args.end or (date.today() - timedelta(days=1))
     fill_from = args.fill_from or (end - timedelta(days=args.recheck_days)
                                    if args.recheck_days else None)
+
+    if args.existing_only:
+        stored = set(store_tickers(CHAINS_DIR))
+        dropped = [t for t in tickers if t not in stored]
+        if dropped:
+            _log(f"not in the chain store (--existing-only): {', '.join(dropped)}")
+        tickers = [t for t in tickers if t in stored]
 
     if args.dry_run:
         p = plan(tickers, start=args.start, end=end, every=args.every,
@@ -754,7 +782,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     try:
         s = refresh(av, tickers, start=args.start, end=end, fill_from=fill_from,
                     every=args.every, max_days=args.max_days, sleep=args.sleep,
-                    equity=not args.no_equity, **dirs)
+                    equity=not args.no_equity, existing_only=args.existing_only, **dirs)
     except FatalAVError as exc:
         _log(f"STOPPED: {exc}  (everything fetched so far is saved; re-run to resume)")
         return 2

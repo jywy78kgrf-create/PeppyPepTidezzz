@@ -31,6 +31,9 @@ services:
       AUTO_MAX_PER_STRATEGY: ${AUTO_MAX_PER_STRATEGY:-2}   # open positions per strategy (0 = no cap)
       AUTO_REQUIRE_OOS_RETURN: ${AUTO_REQUIRE_OOS_RETURN:-1}  # must profit before the holdout too
       AUTO_RETEST_DAYS: ${AUTO_RETEST_DAYS:-7}               # re-test promoted configs weekly
+      # live-rules sleeve: OFF unless rules that passed the safety screen are listed
+      AUTO_RULES: ${AUTO_RULES:-}                            # e.g. R1,R3
+      AUTO_RULES_MAX_OPEN: ${AUTO_RULES_MAX_OPEN:-4}         # the sleeve's own slots
     volumes:
       - ./data:/app/data        # your option chains + universe (bind mount)
       - paperstate:/app/.state  # persisted paper-trading book

@@ -186,12 +186,16 @@ class Portfolio:
         return len(self.open_positions) < self.max_concurrent
 
     def open(self, spec: StrategySpec, chain: list[OptionQuote], asof: date,
-             profit_target: float, stop_mult: float) -> OpenPosition | None:
+             profit_target: float, stop_mult: float,
+             stop_credit_mult: float | None = None) -> OpenPosition | None:
         """Open a spec at executable prices; book cash and costs.
 
         Returns the :class:`OpenPosition`, or None if any leg is unquotable.
         ``profit_target`` is the fraction of the entry credit/debit to capture;
         ``stop_mult`` is the multiple of capital-at-risk that triggers a stop.
+        ``stop_credit_mult`` (credit structures only, optional) instead stops
+        when the loss reaches that multiple of the credit — e.g. 2.0 closes a
+        $100-credit spread once it has lost $200.
         """
         fills: list[Fill] = []
         signed_cash = 0.0  # + received, - paid (premium only)
@@ -232,7 +236,11 @@ class Portfolio:
             # entry_mark < 0; target sits between entry_mark and 0 and the
             # engine triggers on value RISING through it (value >= target).
             target_value = entry_mark * (1.0 - profit_target)
-            stop_value = entry_mark - stop_mult * capital_at_risk
+            if stop_credit_mult is not None:
+                # loss of stop_credit_mult x the credit: mark falls that far below entry
+                stop_value = entry_mark * (1.0 + stop_credit_mult)
+            else:
+                stop_value = entry_mark - stop_mult * capital_at_risk
         else:  # debit: profit as the asset value rises
             target_value = entry_mark + profit_target * capital_at_risk
             # Stop after losing stop_mult x capital-at-risk. A debit structure's
@@ -377,6 +385,7 @@ class Portfolio:
             closed=asof, open_fills=pos.open_fills, close_fills=fills,
             pnl=round(pnl, 4), holding_cost=round(pos.holding_cost, 4),
             gross_pnl=round(gross_pnl, 4), costs=round(costs, 4), closed_reason=reason,
+            capital_at_risk=round(pos.capital_at_risk, 2),
         )
         self.trades.append(trade)
         if pos in self.open_positions:

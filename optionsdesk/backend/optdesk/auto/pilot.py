@@ -110,6 +110,17 @@ class AutoConfig:
     demote_drawdown_frac: float = 0.5    # give back > this fraction of peak realized -> demote
     demote_min_trades: int = 4           # don't judge a config until this many closes
 
+    # Live-rules sleeve (optdesk.rules): fixed rules, live allocation. OFF
+    # until rules pass the historical safety screen — list the ones that did in
+    # AUTO_RULES (e.g. "R1,R3"). It has its OWN slots; research keeps its own.
+    rules_enabled: tuple = ()            # rule ids, e.g. ("R1", "R3")
+    rules_max_open: int = 4              # the sleeve's slots (separate from research's)
+    rules_max_per_rule: int = 2
+    rules_risk_frac: float = 0.08        # sleeve's total risk cap (fraction of equity)
+    rules_bench_min_trades: int = 6      # judge a rule only after this many closes
+    rules_bench_avg_r: float = -0.25     # bench below this (shrunk) average R
+    rules_fetch_per_cycle: int = 6       # live chains a cycle may pull for candidates
+
 
 def _env_config() -> AutoConfig:
     """Default AutoConfig with .env overrides for the knobs people actually
@@ -147,6 +158,10 @@ def _env_config() -> AutoConfig:
     cfg.require_positive_oos_return = _flag("AUTO_REQUIRE_OOS_RETURN",
                                             cfg.require_positive_oos_return)
     cfg.retest_days = _num("AUTO_RETEST_DAYS", cfg.retest_days, float)
+    raw_rules = os.getenv("AUTO_RULES")
+    if raw_rules is not None:
+        cfg.rules_enabled = tuple(r.strip().upper() for r in raw_rules.split(",") if r.strip())
+    cfg.rules_max_open = _num("AUTO_RULES_MAX_OPEN", cfg.rules_max_open, int)
     return cfg
 
 
@@ -168,6 +183,8 @@ class AutoPilot:
         learn_fn: Optional[Callable] = None,
         live_chain_fn: Optional[Callable] = None,
         now_fn: Callable[[], datetime] = datetime.utcnow,
+        rules_watch_fn: Optional[Callable] = None,
+        rules_confirm_fn: Optional[Callable] = None,
     ) -> None:
         self.settings = settings
         self.cfg = config or _env_config()
@@ -197,6 +214,13 @@ class AutoPilot:
         # UI's engine view. Guarded by _lock; writes are all short.
         self._research_live: dict = {"active": False}
         self._research_last: Optional[dict] = None
+        # live-rules sleeve: today's watchlist (from the last close's measures),
+        # recent live re-checks, and test seams (None = the real computations)
+        self._rules_watch: dict = {}
+        self._rules_tried: dict[tuple[str, str], datetime] = {}
+        self._rules_ivh = None
+        self._rules_watch_fn = rules_watch_fn      # (now, rules) -> [(ticker, rule_key, dir)]
+        self._rules_confirm_fn = rules_confirm_fn  # (rule, ticker, chain, now, dir) -> bool
 
     # ------------------------------------------------------------------ #
     # Lazy default dependencies (kept out of __init__ so tests never touch them)
@@ -328,6 +352,8 @@ class AutoPilot:
             "day_anchor": None,   # {"date": iso, "equity": float}
             "breaker": {"tripped": False, "reason": None, "at": None},
             "activity": [],
+            "rules": {},          # rule key -> live record {closed, sum_r, pnl, peak_pnl, active}
+            "rules_opens": 0,     # turn-taking counter for equal-priority rules
         }
 
     def _load(self) -> dict:
@@ -390,6 +416,7 @@ class AutoPilot:
                 "promoted": [dict(p) for p in s["promoted"]],
                 "managed_positions": len(s["managed"]),
                 "config": asdict(self.cfg),
+                "rules": self.rules_status(),
             }
 
     def activity(self, limit: int = 50) -> list[dict]:
@@ -736,10 +763,15 @@ class AutoPilot:
             self._log("close", f"{pos.ticker} {pos.spec_name} -> {reason} "
                                f"pnl={closed.upnl:+.2f}")
             self._settle_config(m.get("config_id"), closed.upnl)
+            if m.get("rule"):
+                self._settle_rule(m, closed.upnl)
             self._state["managed"].pop(key, None)
 
         # 4) open new positions from promoted configs
         self._open_from_promoted(broker, now, total)
+
+        # 5) the live-rules sleeve (its own slots; no-op unless AUTO_RULES set)
+        self._open_from_rules(broker, now, total)
 
         self._state["last_trade_cycle"] = now.isoformat()
         self._save()
@@ -749,13 +781,18 @@ class AutoPilot:
         from ..strategies.library import STRATEGIES
 
         open_positions = [p for p in broker.positions() if p.status == "OPEN"]
-        slots = self.cfg.max_open_positions - len(open_positions)
+        # research's own book: everything but the rules sleeve's positions (they
+        # have their own slots). User-opened positions still count here.
+        research_open = [p for p in open_positions if not self._is_rule_pos(p)]
+        slots = self.cfg.max_open_positions - len(research_open)
         opens_left = min(self.cfg.max_opens_per_cycle, max(0, slots))
         if opens_left <= 0:
             return
 
         gate = self._build_gate()
-        rc = RiskConfig(max_concurrent=self.cfg.max_open_positions)
+        # the budget sees the WHOLE book (total/ticker/sector risk caps), so its
+        # concurrency ceiling covers both sleeves' slots
+        rc = RiskConfig(max_concurrent=self.cfg.max_open_positions + self._rules_slots())
         sizer = PositionSizer(rc)
         budget = RiskBudget(rc, self._sector_map())
         held = {p.ticker.upper() for p in open_positions}
@@ -764,7 +801,7 @@ class AutoPilot:
         # concentration cap: open positions per strategy, across all of that
         # strategy's configs (two long-put configs are still one bearish bet)
         cap = int(self.cfg.max_open_per_strategy or 0)
-        per_strategy = Counter(p.spec_name for p in open_positions)
+        per_strategy = Counter(p.spec_name for p in research_open)
 
         for config in [p for p in self._state["promoted"] if p.get("active")]:
             if opens_left <= 0:
@@ -832,6 +869,251 @@ class AutoPilot:
                                   f"holdout={config['holdout_score']})")
 
     # ------------------------------------------------------------------ #
+    # Live-rules sleeve (optdesk.rules)
+    # ------------------------------------------------------------------ #
+    def _rules_slots(self) -> int:
+        return int(self.cfg.rules_max_open) if self.cfg.rules_enabled else 0
+
+    def _is_rule_pos(self, pos) -> bool:
+        return bool((self._state["managed"].get(self._pos_key(pos)) or {}).get("rule"))
+
+    def _enabled_rules(self) -> list:
+        from ..rules.rules import RULES
+        return [RULES[i] for i in self.cfg.rules_enabled if i in RULES]
+
+    @staticmethod
+    def _fresh_rule_stats() -> dict:
+        return {"closed": 0, "sum_r": 0.0, "pnl": 0.0, "peak_pnl": 0.0,
+                "active": True, "benched_reason": None}
+
+    def _rule_priority(self, key: str) -> float:
+        """Live average R shrunk toward 0 while the sample is small (k = 6); 0
+        until the rule has enough closes to judge — so new rules take turns."""
+        st = self._state.setdefault("rules", {}).get(key)
+        if not st or st["closed"] < self.cfg.rules_bench_min_trades:
+            return 0.0
+        n = st["closed"]
+        return (st["sum_r"] / n) * n / (n + 6)
+
+    def _rule_watchlist(self, now: datetime, rules: list) -> list:
+        """Today's candidates [(ticker, rule_key, direction)] from the LAST
+        CLOSE's measures — the same inputs the safety screen tested. Computed
+        once a day from stored data (no API calls)."""
+        today = now.date().isoformat()
+        keys = [r.key for r in rules]
+        w = self._rules_watch
+        if w.get("date") == today and w.get("rules") == keys:
+            return w["candidates"]
+        stale = None
+        if self._rules_watch_fn is not None:
+            cands = list(self._rules_watch_fn(now, rules))
+        else:
+            cands, stale = self._compute_rule_watchlist(now, rules)
+        self._rules_watch = {"date": today, "rules": keys, "candidates": cands}
+        self._rules_tried.clear()
+        if stale:
+            self._log("rules", f"no rule trades today: market data is stale (last "
+                               f"session {stale}) — check the nightly refresh")
+        else:
+            names = ", ".join(f"{tk} {k.split('@')[0]}" for tk, k, _ in cands[:8])
+            self._log("rules", f"watchlist {today}: {len(cands)} candidate(s)"
+                               + (f": {names}{' ...' if len(cands) > 8 else ''}"
+                                  if cands else ""))
+        return cands
+
+    def _compute_rule_watchlist(self, now: datetime, rules: list) -> tuple[list, Optional[str]]:
+        from ..data.loader import EquityStore
+        from ..rules.features import eod_features
+        from ..rules.ivhist import IvHistory
+        self._rules_ivh = IvHistory()
+        eq = EquityStore()
+        cands: list = []
+        latest: Optional[date] = None
+        for tk in self.store.tickers():
+            todo = [r for r in rules if r.applies_to(tk)]
+            if not todo:
+                continue
+            f = eod_features(tk, self._rules_ivh, eq)
+            if f is None:
+                continue
+            latest = f.day if latest is None else max(latest, f.day)
+            if (now.date() - f.day).days > 5:
+                continue                         # never trade on stale measures
+            for r in todo:
+                d = r.direction(f)
+                if d is not None:
+                    cands.append((tk, r.key, d))
+        stale = (latest.isoformat()
+                 if latest is not None and (now.date() - latest).days > 5 else None)
+        return cands, stale
+
+    def _rule_confirms(self, rule, ticker: str, chain: list, now: datetime,
+                       direction: int) -> bool:
+        """Real-time data has the last word: the condition must still hold with
+        the LIVE chain's IV30 (ranked against the history before today)."""
+        if self._rules_confirm_fn is not None:
+            return bool(self._rules_confirm_fn(rule, ticker, chain, now, direction))
+        from ..data.loader import EquityStore
+        from ..rules.features import live_features
+        from ..rules.ivhist import IvHistory, iv30_from_quotes
+        got = iv30_from_quotes(chain)
+        if got is None:
+            return False
+        if self._rules_ivh is None:
+            self._rules_ivh = IvHistory()
+        f = live_features(ticker, now.date(), got[0], self._rules_ivh, EquityStore())
+        return rule.direction(f) == direction
+
+    def _rule_management_record(self, rule, spec: StrategySpec, qty: int,
+                                unit_risk: float) -> dict:
+        """Exits per the rule: credit — take 50% of the credit, stop at a loss of
+        2x the credit; debit — take +100% of the premium, no stop (risk is the
+        premium). Both close at the rule's DTE."""
+        min_expiry = min(leg.expiry for leg in spec.legs)
+        risk = unit_risk * qty
+        if rule.credit:
+            credit = max(0.0, float(spec.max_profit)) * qty
+            target = rule.profit_target * credit
+            stop = -(rule.stop_credit_mult or 1.0) * credit
+        else:
+            target = rule.profit_target * risk
+            stop = -2.0 * risk                   # unreachable: a long option's loss is its premium
+        return {
+            "config_id": f"rule:{rule.key}", "rule": rule.key,
+            "target_upnl": round(target, 2), "stop_upnl": round(stop, 2),
+            "close_by": (min_expiry - timedelta(days=rule.close_dte)).isoformat(),
+            "expiry": min_expiry.isoformat(),
+            "unit_risk": round(unit_risk, 2), "contracts": qty, "risk": round(risk, 2),
+        }
+
+    def _settle_rule(self, m: dict, pnl: float) -> None:
+        """Feed a close into its rule's live record; bench genuine losers."""
+        key = m["rule"]
+        risk = float(m.get("risk") or 0.0) or 1.0
+        st = self._state.setdefault("rules", {}).setdefault(key, self._fresh_rule_stats())
+        st["closed"] += 1
+        st["sum_r"] = round(st["sum_r"] + pnl / risk, 4)
+        st["pnl"] = round(st["pnl"] + pnl, 2)
+        st["peak_pnl"] = round(max(st["peak_pnl"], st["pnl"]), 2)
+        n = st["closed"]
+        if not st["active"] or n < self.cfg.rules_bench_min_trades:
+            return
+        avg = st["sum_r"] / n
+        reason = None
+        if avg * n / (n + 6) < self.cfg.rules_bench_avg_r:
+            reason = f"average R {avg:+.2f} over {n} closes"
+        elif st["peak_pnl"] > 0 and st["peak_pnl"] - st["pnl"] > 0.5 * st["peak_pnl"]:
+            reason = (f"gave back {st['peak_pnl'] - st['pnl']:,.0f} of its "
+                      f"{st['peak_pnl']:,.0f} peak profit")
+        if reason:
+            st["active"] = False
+            st["benched_reason"] = reason
+            self._log("demote", f"rule {key} benched — {reason}")
+
+    def _open_from_rules(self, broker, now: datetime, equity_total: float) -> None:
+        rules = self._enabled_rules()
+        if not rules:
+            return
+        stats = self._state.setdefault("rules", {})
+        active = [r for r in rules
+                  if stats.setdefault(r.key, self._fresh_rule_stats())["active"]]
+        if not active:
+            return
+        open_positions = [p for p in broker.positions() if p.status == "OPEN"]
+        mine = [(p, self._state["managed"][self._pos_key(p)])
+                for p in open_positions if self._is_rule_pos(p)]
+        opens_left = min(self.cfg.max_opens_per_cycle,
+                         max(0, self.cfg.rules_max_open - len(mine)))
+        cands = self._rule_watchlist(now, active)   # also logs the day's list
+        if opens_left <= 0 or not cands:
+            return
+        per_rule = Counter(m["rule"] for _, m in mine)
+        sleeve_risk = sum(float(m.get("risk") or 0.0) for _, m in mine)
+        sleeve_cap = equity_total * self.cfg.rules_risk_frac
+        held = {p.ticker.upper() for p in open_positions}
+        shims = [_RiskShim(p, self._state["managed"].get(self._pos_key(p)))
+                 for p in open_positions]
+        sector = self._sector_map()
+        by_key = {r.key: r for r in active}
+        order = {r.key: i for i, r in enumerate(active)}
+        turn = int(self._state.get("rules_opens", 0))
+        prio = {k: self._rule_priority(k) for k in by_key}
+        pool = [c for c in cands if c[1] in by_key]
+        fetched = 0
+        while pool and opens_left > 0 and fetched < self.cfg.rules_fetch_per_cycle:
+            # best live performer first; equal priority -> rules take turns
+            # (re-picked after every open, so one rule can't take every slot)
+            best = min(pool, key=lambda c: (-prio[c[1]],
+                                            (order[c[1]] - turn) % len(active)))
+            pool.remove(best)
+            tk, key, direction = best
+            rule = by_key[key]
+            tku = tk.upper()
+            if per_rule[key] >= self.cfg.rules_max_per_rule:
+                continue
+            if tku in held or self._on_cooldown(tku, now):
+                continue
+            tried = self._rules_tried.get((tku, key))
+            if tried is not None and now - tried < timedelta(minutes=60):
+                continue                         # re-check a miss at most hourly
+            self._rules_tried[(tku, key)] = now
+            fetched += 1
+            try:
+                chain = self._fetch_live_chain(tku)
+                if not chain or not self._rule_confirms(rule, tku, chain, now, direction):
+                    continue
+                spec = rule.build(chain, direction)
+                if spec is None:
+                    continue
+                if not self._earnings_ok(tku, min(l.expiry for l in spec.legs),
+                                         spec.name, now):
+                    self._log("skip", f"{tku} rule {key}: earnings report inside "
+                                      f"holding window")
+                    continue
+                spec.meta["config_id"] = f"rule:{key}"   # ledger attribution
+                rc = RiskConfig(risk_per_trade=rule.risk_per_trade,
+                                max_concurrent=self.cfg.max_open_positions
+                                + self.cfg.rules_max_open)
+                unit_risk = unit_risk_for(spec, equity_total, rc)
+                if unit_risk <= 0:
+                    continue
+                desired = PositionSizer(rc).desired_contracts(spec, equity_total, unit_risk)
+                room = math.floor(max(0.0, sleeve_cap - sleeve_risk) / unit_risk)
+                qty = RiskBudget(rc, sector).fit(spec, min(desired, room), unit_risk,
+                                                 equity_total, shims)
+                if qty < 1:
+                    continue
+                pos = broker.open(spec, chain, qty=qty)
+            except Exception as exc:  # noqa: BLE001
+                self._log("error", f"rule {key} open {tku} failed: {exc}")
+                continue
+            m = self._rule_management_record(rule, spec, qty, unit_risk)
+            self._state["managed"][self._pos_key(pos)] = m
+            self._state["last_opened"][tku] = now.isoformat()
+            turn += 1
+            self._state["rules_opens"] = turn
+            held.add(tku)
+            shims.append(_RiskShim(pos, m))
+            per_rule[key] += 1
+            sleeve_risk += m["risk"]
+            opens_left -= 1
+            self._log("open", f"{tku} {spec.name} x{qty} (risk ${m['risk']:,.0f}, "
+                              f"rule {key})")
+
+    def rules_status(self) -> dict:
+        from ..rules.rules import RULES
+        with self._lock:
+            return {
+                "enabled": list(self.cfg.rules_enabled),
+                "unknown": [i for i in self.cfg.rules_enabled if i not in RULES],
+                "max_open": self.cfg.rules_max_open,
+                "max_per_rule": self.cfg.rules_max_per_rule,
+                "stats": {k: dict(v) for k, v in self._state.get("rules", {}).items()},
+                "watch_date": self._rules_watch.get("date"),
+                "watch_candidates": len(self._rules_watch.get("candidates") or []),
+            }
+
+    # ------------------------------------------------------------------ #
     # Helpers
     # ------------------------------------------------------------------ #
     @staticmethod
@@ -875,7 +1157,8 @@ class AutoPilot:
         # premium) stop applies to the WHOLE book — including positions opened
         # before this rule existed, whose stored stop_upnl still sits at -100%.
         stop = m.get("stop_upnl", float("-inf"))
-        if pos.spec_name not in self._SHORT_PREMIUM:
+        # (rule positions keep their rule's own exits — e.g. R3 has no stop)
+        if pos.spec_name not in self._SHORT_PREMIUM and not m.get("rule"):
             ur, n = m.get("unit_risk"), m.get("contracts")
             if ur and n:
                 stop = -self.cfg.long_stop_frac * float(ur) * int(n)

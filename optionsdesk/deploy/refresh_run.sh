@@ -29,7 +29,9 @@ TOPIC="https://ntfy.sh/${NTFY_TOPIC}"
 # Override for a later backfill: FILL_FROM=2027-01-04 sh deploy/refresh_run.sh --bg
 FILL_FROM="${FILL_FROM:-2026-06-26}"
 IMPORT="docker compose exec -T backend python -m optdesk.data.refresh_av"
-NIGHTLY="30 6 * * 2-6 cd $DIR && $IMPORT --recheck-days 14 > data/refresh-nightly.log 2>&1 && docker compose restart backend >> data/refresh-nightly.log 2>&1"
+# the nightly also extends the live-rules IV history before the restart (a
+# failure there never blocks the restart that loads the new chains)
+NIGHTLY="30 6 * * 2-6 cd $DIR && $IMPORT --recheck-days 14 > data/refresh-nightly.log 2>&1 && (docker compose exec -T backend python -m optdesk.rules.ivhist >> data/refresh-nightly.log 2>&1; docker compose restart backend >> data/refresh-nightly.log 2>&1)"
 cd "$DIR" || exit 1
 
 if [ "${1:-}" = "--bg" ]; then

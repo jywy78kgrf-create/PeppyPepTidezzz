@@ -192,10 +192,11 @@ store's last date, so the store must keep up:
   always ends with that reset.
 - *Nightly top-up* (installed by `refresh_run.sh`; add it by hand otherwise):
   appends the previous session before the US open, re-checks the last 14 days
-  for holes, and restarts the backend so the desk re-reads the store:
+  for holes, extends the live-rules IV history, and restarts the backend so the
+  desk re-reads the store:
 
   ```
-  30 6 * * 2-6 cd /root/optionsdesk && docker compose exec -T backend python -m optdesk.data.refresh_av --recheck-days 14 > data/refresh-nightly.log 2>&1 && docker compose restart backend >> data/refresh-nightly.log 2>&1
+  30 6 * * 2-6 cd /root/optionsdesk && docker compose exec -T backend python -m optdesk.data.refresh_av --recheck-days 14 > data/refresh-nightly.log 2>&1 && (docker compose exec -T backend python -m optdesk.rules.ivhist >> data/refresh-nightly.log 2>&1; docker compose restart backend >> data/refresh-nightly.log 2>&1)
   ```
 - *Ad hoc:* `docker compose exec -T backend python -m optdesk.data.refresh_av
   --dry-run` shows what's missing; `--fill-from DATE` retries every missing day
@@ -205,6 +206,22 @@ store's last date, so the store must keep up:
 **Autopilot guardrails** (defaults; override in `.env`, then
 `docker compose up -d`): `AUTO_MAX_PER_STRATEGY=2`, `AUTO_REQUIRE_OOS_RETURN=1`,
 `AUTO_RETEST_DAYS=7` — see the AutoPilot section of the main README.
+
+**Live-rules sleeve** (`optdesk/rules`, OFF by default): three fixed rules
+that trade from today's data instead of a backtest search, in 4 slots of their
+own. A historical screen can only veto them:
+
+1. `cd /root/optionsdesk && sh deploy/rules_run.sh --bg` backfills SPY/IWM/QQQ
+   from 2019 (the 2020 crash), builds the 30-day IV history, runs the screen,
+   and pings ntfy with each rule's verdict. Progress: `tail -5 data/rules-run.log`
+   (results: `data/derived/rules_screen.json`, and in `atlas_status.sh`).
+2. Only for rules that PASSED: `AUTO_RULES=R1,R3` (say) in `.env`, then
+   `docker compose up -d`. Remove them from the list to stop; open positions
+   are still managed to their exits.
+
+The rules' parameters are frozen: a change makes a new version (`R1@v2`) that
+must pass the screen again. The sleeve benches a rule on its own live record
+(average R below -0.25 after 6 closes, or giving back half its peak profit).
 
 ## If something looks wrong
 

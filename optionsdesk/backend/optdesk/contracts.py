@@ -124,6 +124,7 @@ class Trade:
     costs: float = 0.0            # commissions + slippage + holding
     closed_reason: str = ""       # "expiry" | "target" | "stop" | "close_dte"
     #                             # | "assigned" | "delisted" | "end"
+    capital_at_risk: float = 0.0  # planned risk at open (debit paid / max loss or margin)
 
 
 # --------------------------------------------------------------------------- #

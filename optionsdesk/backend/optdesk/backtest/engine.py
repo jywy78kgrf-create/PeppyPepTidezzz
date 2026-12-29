@@ -92,18 +92,29 @@ class Backtester:
     # ------------------------------------------------------------------ #
     def run(self, strategy_name: str, params: dict, tickers: list[str],
             start: date, end: date, capital: float | None = None,
-            risk: RiskConfig | dict | None = None) -> BacktestResult:
+            risk: RiskConfig | dict | None = None, *,
+            signal_fn=None, candidates_fn=None) -> BacktestResult:
         """Backtest ``strategy_name`` over ``tickers`` within ``[start, end]``.
 
         ``risk`` selects the position-sizing rule and portfolio risk budget
         (see :class:`optdesk.risk.RiskConfig`); positions are sized to that
         budget instead of a flat 1 lot. Returns a :class:`BacktestResult` with a
         daily equity curve, round-trip trades, and survivorship-aware metrics.
+
+        Rule mode (both optional, used by the live-rules safety screen):
+        ``signal_fn(ticker, day, chain) -> StrategySpec | None`` replaces the
+        named builder and the signal gate; ``candidates_fn(day) -> tickers``
+        limits which tickers are considered that day, and only their chains
+        (plus open/queued positions') are read — so a long multi-year run over
+        the whole universe stays fast.
         """
-        if strategy_name not in STRATEGIES:
-            raise KeyError(f"Unknown strategy '{strategy_name}'. "
-                           f"Known: {sorted(STRATEGIES)}")
-        builder = STRATEGIES[strategy_name]
+        if signal_fn is None:
+            if strategy_name not in STRATEGIES:
+                raise KeyError(f"Unknown strategy '{strategy_name}'. "
+                               f"Known: {sorted(STRATEGIES)}")
+            builder = STRATEGIES[strategy_name]
+        else:
+            builder = None
         cfg = dict(_RUN_DEFAULTS)
         cfg.update(params or {})
 
@@ -120,7 +131,7 @@ class Backtester:
 
         # Optional signal gate (lazy import — the module may not exist).
         gate = None
-        if cfg.get("use_signals", True):
+        if signal_fn is None and cfg.get("use_signals", True):
             try:
                 from ..signals.equity import build_default_gate
             except ImportError:
@@ -144,7 +155,14 @@ class Backtester:
         equity_curve: list[EquityPoint] = []
 
         for day in all_dates:
-            chains = self._chains_on(tickers, day)
+            if candidates_fn is not None:
+                # only what today needs: open + queued positions (candidates'
+                # chains are read lazily in step 4, and only if a slot is free)
+                needed = ({p.spec.ticker for p in pf.open_positions}
+                          | {p.ticker for p in pending})
+                chains = self._chains_on(sorted(needed), day)
+            else:
+                chains = self._chains_on(tickers, day)
             for tk, ch in chains.items():
                 u = _underlying(ch)
                 if u > 0:
@@ -215,13 +233,15 @@ class Backtester:
             # 4) Generate new signals (one per ticker per cooldown window).
             cur_equity = pf.equity(chains, day, underlyings=last_underlying)
             pending_tickers = {p.ticker for p in pending}
-            for tk in tickers:
+            if candidates_fn is not None:
+                cands = set(candidates_fn(day) or ())
+                scan = [t for t in tickers if t in cands]
+            else:
+                scan = tickers
+            for tk in scan:
                 if len(pf.open_positions) + len(pending) >= cfg["max_concurrent"]:
                     break
                 if not self.store.is_active(tk, day):
-                    continue
-                chain = chains.get(tk)
-                if not chain:
                     continue
                 last = last_signal.get(tk)
                 if last is not None and (day - last).days < cfg["signal_cooldown"]:
@@ -229,9 +249,18 @@ class Backtester:
                 if tk in pending_tickers or any(
                         p.spec.ticker == tk for p in pf.open_positions):
                     continue
-                if gate is not None and not gate.allow(tk, day, strategy_name):
+                chain = chains.get(tk)
+                if chain is None and candidates_fn is not None:
+                    chain = self._chains_on([tk], day).get(tk) or []
+                    chains[tk] = chain
+                if not chain:
                     continue
-                spec = self._build(builder, chain, params or {}, cfg)
+                if signal_fn is not None:
+                    spec = signal_fn(tk, day, chain)
+                else:
+                    if gate is not None and not gate.allow(tk, day, strategy_name):
+                        continue
+                    spec = self._build(builder, chain, params or {}, cfg)
                 if spec is None:
                     continue
                 if fill_lag >= 1:
@@ -260,7 +289,9 @@ class Backtester:
         #    fill — they are dropped, not force-filled.
         if all_dates:
             last_day = all_dates[-1]
-            chains = self._chains_on(tickers, last_day)
+            chains = self._chains_on(
+                tickers if candidates_fn is None
+                else sorted({p.spec.ticker for p in pf.open_positions}), last_day)
             for pos in list(pf.open_positions):
                 tk = pos.spec.ticker
                 chain = chains.get(tk, [])
@@ -370,7 +401,8 @@ class Backtester:
         if qty < 1:
             return None
         spec = _scale_spec(spec, qty, unit_risk)
-        return pf.open(spec, chain, day, cfg["profit_target"], cfg["stop_mult"])
+        return pf.open(spec, chain, day, cfg["profit_target"], cfg["stop_mult"],
+                       stop_credit_mult=cfg.get("stop_credit_mult"))
 
     def _assignable_legs(self, pos: OpenPosition, chain: list[OptionQuote],
                          u: float | None, threshold: float) -> list:

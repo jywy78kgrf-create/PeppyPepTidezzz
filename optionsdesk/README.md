@@ -46,6 +46,7 @@ optionsdesk/
     backtest/           event-driven engine + portfolio accounting
     risk/               position sizing + portfolio risk budgeting
     learn/              recursive walk-forward learning loop
+    rules/              live-rules sleeve: fixed rules, IV history, safety screen
     paper/              paper-trading broker (persisted)
     brokers/            broker base + IBKR live seam
     live/               Alpha Vantage premium client
@@ -155,9 +156,40 @@ keep losing live get demoted. Controls, all in the Paper panel:
     its own tickers with fresh data; one that no longer clears the bar is
     benched (no new opens; open positions still run to their exits).
 
-API: `GET /api/auto/status`, `POST /api/auto/enable|disable`,
-`GET /api/auto/activity`. The pilot only ever talks to the paper broker — the
-IBKR adapter is untouched by design.
+### Live-rules sleeve (off until screened)
+
+Beside research, a second sleeve trades **three fixed, pre-registered rules**
+from today's data — no parameter search, so there is nothing to overfit:
+
+| Rule | When | Trade | Exits | Risk |
+|---|---|---|---|---|
+| R1 rich-vol spread | IV30 percentile ≥ 50% and IV/RV20 ≥ 1.2 | bull put spread above the 50-day average, bear call spread below (0.25Δ short, 0.15Δ wing, ~37 DTE) | +50% of credit, loss of 2× credit, 21 DTE | 2% |
+| R2 index condor (SPY/IWM/QQQ) | IV pct ≥ 40%, IV/RV ≥ 1.25, RV10 < RV20, price within 3% of its 50-day average | iron condor, 0.16Δ shorts, 0.10Δ wings | same as R1 | 2% |
+| R3 cheap-vol trend (experimental) | IV pct ≤ 20%, IV/RV ≤ 1.0, price > 50d > 200d (or the mirror) | 0.50Δ call (put), ~52 DTE | +100% of premium, 21 DTE, no stop | 1% |
+
+Only liquid quotes are used (bid > 0, OI ≥ 100, spread ≤ max(10% of mid,
+$0.05)). Each trading day starts from a watchlist of yesterday's closing
+measures — the same inputs the screen tested — and every candidate is
+re-checked against the **live** chain's IV before it opens.
+
+- **Safety screen, veto only** (`python -m optdesk.rules.screen`): each rule
+  runs through the backtester on the stored chains (2019 onward for the index
+  ETFs) and must show ≥ 30 trades, a non-negative return, max drawdown no worse
+  than −20%, and no trade worse than −3R. Results: `data/derived/rules_screen.json`.
+- **Off by default**: list the rules that passed in `AUTO_RULES` (e.g. `R1,R3`).
+- **Its own book**: 4 slots (`AUTO_RULES_MAX_OPEN`), at most 2 per rule, 8% of
+  equity at risk in total; rules take turns until each has a live record, then
+  the better live average R goes first. A rule is benched when its average R
+  is below −0.25 after 6 closes, or it gives back half its peak profit.
+- **Frozen**: parameters never auto-tune; a change is a new version (`R1@v2`)
+  that must pass the screen again.
+
+The IV history (`data/derived/iv30.parquet`) is built by
+`python -m optdesk.rules.ivhist` and extended by the nightly top-up.
+
+API: `GET /api/auto/status` (includes the sleeve under `rules`),
+`POST /api/auto/enable|disable`, `GET /api/auto/activity`. The pilot only ever
+talks to the paper broker — the IBKR adapter is untouched by design.
 
 ## Trusting the numbers
 
