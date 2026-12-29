@@ -311,12 +311,19 @@ class PaperBroker:
             contracts = leg.quantity * qty
             sign = -1.0 if leg.action == Action.BUY else 1.0  # buy spends cash
             net_cash_flow += sign * price * contracts * CONTRACT_MULT
+            # Pin the position to the ACTUAL filled contract (the matched
+            # quote), not the strategy's requested strike. _match_quote picks
+            # the nearest strike within the expiry, so a requested strike that
+            # isn't listed would be recorded as a contract the live feed never
+            # quotes — later marks couldn't match it and fell back to the stale
+            # store. Recording q.strike/q.expiry keeps every leg on a contract
+            # the live chain actually prices.
             legs_state.append(
                 {
                     "action": leg.action.value,
                     "kind": leg.kind.value,
-                    "strike": leg.strike,
-                    "expiry": leg.expiry.isoformat(),
+                    "strike": q.strike,
+                    "expiry": q.expiry.isoformat(),
                     "quantity": contracts,
                     "open_price": price,
                 }
@@ -415,7 +422,9 @@ class PaperBroker:
                 self.snapshot(live=live_now)
                 return {"live": live_now, "marked": 0}
             if not getattr(av, "configured", False):
-                return self._mark_fallback(store, "alpha_vantage_key not configured")
+                # No live source at all: this deployment also OPENS off the
+                # store, so marking off it is same-vintage and correct.
+                return self._mark_historical(store, "alpha_vantage_key not configured")
             # off-hours throttle: EOD prices don't move, so refresh at most every
             # 15 min; between refreshes hold the last mark (no overnight polling).
             now_ts = datetime.now(timezone.utc)
@@ -446,7 +455,10 @@ class PaperBroker:
                     results = list(ex.map(_fetch, tickers))
             for tk, rows, err in results:
                 if err is not None:
-                    return self._mark_fallback(store, f"{tk}: {err}")
+                    # AV configured but hiccuped (rate limit / note / transport):
+                    # HOLD last live marks — never re-price live positions off the
+                    # months-old store (that was the phantom-mark bug).
+                    return self._hold_marks(f"{tk}: {err}")
                 chains[tk] = [r for r in rows if isinstance(r, dict)]
             marked = 0
             for pos in open_pos:
@@ -464,10 +476,13 @@ class PaperBroker:
             self.snapshot(live=live_now)
             return {"live": live_now, "marked": marked}
         except Exception as exc:  # noqa: BLE001 - marking must never crash the API
-            return self._mark_fallback(store, f"live marking failed: {exc}")
+            return self._hold_marks(f"live marking failed: {exc}")
 
-    def _mark_fallback(self, store: Optional[ChainStore], reason: str) -> dict:
-        """Historical-chain fallback for ``mark_live``; also never raises."""
+    def _mark_historical(self, store: Optional[ChainStore], reason: str) -> dict:
+        """Mark off the latest historical chain. Used ONLY when no live source is
+        configured — a no-AV deployment opens AND marks off the same store, so
+        there is no live-vs-stale vintage mismatch and this is correct. Never
+        raises."""
         try:
             self.mark(store if store is not None else ChainStore())
         except Exception as exc:  # noqa: BLE001 - e.g. no chain file for a ticker
@@ -475,8 +490,25 @@ class PaperBroker:
                 self.snapshot(live=False)
             except Exception:  # noqa: BLE001 - truly last-ditch (disk full etc.)
                 pass
-            return {"live": False, "reason": f"{reason}; historical fallback failed: {exc}"}
+            return {"live": False, "reason": f"{reason}; historical mark failed: {exc}"}
         return {"live": False, "reason": reason}
+
+    def _hold_marks(self, reason: str) -> dict:
+        """AV configured but temporarily unavailable -> HOLD each position's last
+        good live mark; never re-price a live-opened position off the months-old
+        store.
+
+        Re-pricing a live-opened position off the stale store matched a
+        near-strike contract at a stale vintage and produced phantom marks (a
+        long call "worth" its intrinsic as if the underlying were ~2.5x its real
+        price), which tripped the profit target and booked a fake win. Marks stay
+        only as current as the live feed: on any AV error we keep the last mark
+        and just record a (non-live) snapshot. Never raises."""
+        try:
+            self.snapshot(live=False)
+        except Exception:  # noqa: BLE001 - truly last-ditch (disk full etc.)
+            pass
+        return {"live": False, "reason": reason, "held_last_mark": True}
 
     def _live_value(self, pos: PaperPosition, contracts: list[dict]) -> tuple[float, bool]:
         """Value a position off normalized realtime contracts, marked at mid.
@@ -501,11 +533,14 @@ class PaperBroker:
             sign = -1.0 if ls["action"] == Action.SELL.value else 1.0
             c = index.get((str(ls["expiry"]), round(float(ls["strike"]), 4),
                            str(ls["kind"]).upper()))
-            if c is None:
+            mid = _live_mid(c) if c is not None else 0.0
+            if c is None or mid <= 0.0:
+                # no live quote (or a 0/empty quote) -> hold this leg flat at its
+                # open price rather than fabricate a mark from a bad quote.
                 all_matched = False
                 value += sign * float(ls["open_price"]) * qty * CONTRACT_MULT
                 continue
-            value += sign * _live_mid(c) * qty * CONTRACT_MULT
+            value += sign * mid * qty * CONTRACT_MULT
         return value, all_matched
 
     def _live_liquidation(self, pos: PaperPosition,
@@ -541,13 +576,14 @@ class PaperBroker:
                            + self.cost.exchange_fee_per_contract) * qty
             c = index.get((str(ls["expiry"]), round(float(ls["strike"]), 4),
                            str(ls["kind"]).upper()))
-            if c is None:
+            price = _live_fill_price(c, close_action, self.cost) if c is not None else 0.0
+            if c is None or price <= 0.0:
                 all_matched = False
-                # can't price the exit fill — hold this leg flat at open price.
+                # no live quote (or a 0/empty quote) -> hold this leg flat at its
+                # open price rather than fabricate an exit fill.
                 value += (1.0 if opened_buy else -1.0) * float(
                     ls["open_price"]) * qty * CONTRACT_MULT
                 continue
-            price = _live_fill_price(c, close_action, self.cost)
             # SELL to close brings cash in (+); BUY to close costs cash (-).
             sign = 1.0 if close_action == Action.SELL else -1.0
             value += sign * price * qty * CONTRACT_MULT
