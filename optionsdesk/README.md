@@ -115,6 +115,13 @@ Format your 112 tickers per **`docs/DATA_CONTRACT.md`** and drop them in
 `data/chains/<TICKER>.parquet` + `data/universe/universe.csv`. Nothing else
 changes — keep delisted names in place so the backtest stays survivorship-honest.
 
+**Keeping it current.** Research only ever sees markets up to the store's last
+date, so a one-time import goes stale. `python -m optdesk.data.refresh_av`
+appends Alpha Vantage `HISTORICAL_OPTIONS` chains + `TIME_SERIES_DAILY` prices
+(premium key) to the same files — schema-faithful, one row group per day,
+resumable, and it retries days AV answers empty. See `deploy/README.md` for the
+one-time backfill and the nightly top-up.
+
 ## Going live (later)
 
 `pip install ib_insync`, run IB Gateway/TWS, set `OPTDESK_LIVE=1` and IBKR_* env
@@ -136,7 +143,17 @@ keep losing live get demoted. Controls, all in the Paper panel:
 - **Circuit breaker** — a −3% day on the paper book trips the pilot and
   disables it until a human re-engages.
 - Guardrails: max 5 open positions, ≤2 opens/cycle, 24h per-ticker cooldown,
-  and it never touches positions you opened manually.
+  and it never touches positions you opened manually. Plus three added after
+  the Dec 2026 forward test (long puts promoted at the bottom of a correction
+  filled every slot, then lost in the rally):
+  - **≤2 open positions per strategy** (`AUTO_MAX_PER_STRATEGY`), across all of
+    that strategy's configs — one bet can't take every slot.
+  - **Profitable before the holdout, too** (`AUTO_REQUIRE_OOS_RETURN`): the
+    best params must also have made money in the search's own out-of-sample
+    fold, so a config that only wins in the latest regime isn't promoted.
+  - **Weekly re-test** (`AUTO_RETEST_DAYS`): each promoted config is re-run on
+    its own tickers with fresh data; one that no longer clears the bar is
+    benched (no new opens; open positions still run to their exits).
 
 API: `GET /api/auto/status`, `POST /api/auto/enable|disable`,
 `GET /api/auto/activity`. The pilot only ever talks to the paper broker — the

@@ -158,6 +158,54 @@ Copy that file somewhere safe (or `scp` it back to the Mac). Hetzner also
 offers automated server snapshots/backups in the console for a small % of the
 server cost — worth enabling.
 
+## Day-to-day operations
+
+All three scripts live in `deploy/` and run on the server from
+`/root/optionsdesk`.
+
+**Status at a glance** — data refresh, research progress and verdicts, promoted
+strategies (with re-test results), and the paper book, in ~20 lines:
+
+```bash
+ssh root@<SERVER_IP> "sh ~/optionsdesk/deploy/atlas_status.sh"
+```
+
+**Phone alerts (ntfy).** `watch.sh` pings on the first promotion, a breaker
+trip, or the desk going down — state changes only, never spam. Put a long random
+topic in the server's `.env` as `NTFY_TOPIC=...` (never in git: anyone who knows
+the topic can read or post your alerts), subscribe to it in the ntfy app, then:
+
+```bash
+( crontab -l 2>/dev/null; echo '*/15 * * * * /root/optionsdesk/deploy/watch.sh' ) | crontab -
+```
+
+**Keeping research data fresh.** Research only sees markets up to the chain
+store's last date, so the store must keep up:
+
+- *One-time backfill + clean research restart* (e.g. after importing an old
+  dump): `cd /root/optionsdesk && sh deploy/refresh_run.sh --bg`. It pauses the
+  autopilot, pulls every missing trading day from Alpha Vantage (≈4–5 h for 112
+  tickers × ~5 months at ≤60 calls/min), sweeps up any days AV answered empty,
+  then **backs up and resets the paper book** so research's next sweep runs on
+  current data, installs the nightly top-up below, and pings ntfy. Progress:
+  `tail -5 data/refresh.log`. Don't use it once a forward test matters — it
+  always ends with that reset.
+- *Nightly top-up* (installed by `refresh_run.sh`; add it by hand otherwise):
+  appends the previous session before the US open, re-checks the last 14 days
+  for holes, and restarts the backend so the desk re-reads the store:
+
+  ```
+  30 6 * * 2-6 cd /root/optionsdesk && docker compose exec -T backend python -m optdesk.data.refresh_av --recheck-days 14 > data/refresh-nightly.log 2>&1 && docker compose restart backend >> data/refresh-nightly.log 2>&1
+  ```
+- *Ad hoc:* `docker compose exec -T backend python -m optdesk.data.refresh_av
+  --dry-run` shows what's missing; `--fill-from DATE` retries every missing day
+  since DATE; `--tickers`, `--max-days`, `--sleep` as needed. Restart the
+  backend afterwards.
+
+**Autopilot guardrails** (defaults; override in `.env`, then
+`docker compose up -d`): `AUTO_MAX_PER_STRATEGY=2`, `AUTO_REQUIRE_OOS_RETURN=1`,
+`AUTO_RETEST_DAYS=7` — see the AutoPilot section of the main README.
+
 ## If something looks wrong
 
 - Dashboard won't load → firewall rule doesn't match your current IP
