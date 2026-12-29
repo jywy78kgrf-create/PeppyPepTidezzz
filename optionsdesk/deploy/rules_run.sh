@@ -50,6 +50,9 @@ $RUN optdesk.rules.ivhist >> "$LOG" 2>&1 || stop "IV history" $?
 echo "== safety screen $(ts)" >> "$LOG"
 $RUN optdesk.rules.screen >> "$LOG" 2>&1 || stop "safety screen" $?
 echo "== SCREEN_DONE $(ts)" >> "$LOG"
-VERDICTS=$(grep -E '^R[0-9]+@v[0-9]+|^PASSED' "$LOG" | sed 's/ |.*->/ ->/' | cut -c1-120)
+# "R1@v1 PASS: 64 trades (9.1/yr), win 69%, ..." - verdict first, checks dropped
+VERDICTS=$(grep -E '^R[0-9]+@v[0-9]+|^PASSED' "$LOG" \
+  | sed -E -e 's/^(R[0-9]+@v[0-9]+) [^:]*: (.*) \| .* -> (PASS|FAIL)$/\1 \3: \2/' \
+           -e 's/^(R[0-9]+@v[0-9]+): (.*) -> FAIL$/\1 FAIL: \2/' | cut -c1-140)
 notify "ATLAS: rules safety screen done" "clipboard" "$VERDICTS
 Nothing trades until you add the passing rules to AUTO_RULES."
