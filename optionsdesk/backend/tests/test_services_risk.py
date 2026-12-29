@@ -578,7 +578,8 @@ def test_covered_call_and_straddle_declare_risk_basis():
     rb = cc.meta["risk_basis"]
     assert 0 < rb < cc.max_loss          # far below stock-to-zero
 
-    ss = STRATEGIES["short_straddle"](chain, und, {})
+    from optdesk.strategies.library import short_straddle
+    ss = short_straddle(chain, und, {})
     assert ss is not None
     assert ss.max_loss == float("inf")   # honest: undefined risk
     assert 0 < ss.meta["risk_basis"] < float("inf")
