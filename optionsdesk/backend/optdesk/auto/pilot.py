@@ -24,6 +24,7 @@ import json
 import math
 import threading
 import traceback
+from collections import Counter
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -57,6 +58,17 @@ class AutoConfig:
     min_holdout_trades: int = 8          # fewer trades = promotion on noise
     max_holdout_drawdown: float = 0.15   # reject configs that cratered in holdout
     max_promoted: int = 5
+    # The best params must ALSO have made money in the search's own
+    # out-of-sample fold — the stretch just BEFORE the holdout. A config that
+    # only wins in the holdout is a bet that the latest regime continues, not
+    # an edge (Dec 2026: long puts promoted at the bottom of a correction, then
+    # a 7.5% rally). Skipped only if the learner reports no pre-holdout result.
+    require_positive_oos_return: bool = True
+    # Re-validate each promoted config on ITS OWN tickers this often (days); a
+    # config that fails is benched: no new opens, open positions still managed
+    # to their exits. The sweep can't do this — its ticker groups shift between
+    # sweeps whenever the universe isn't a multiple of the batch size.
+    retest_days: float = 7.0
 
     # entry edge: short premium only when implied > realized vol (VRP > 0)
     require_vrp_for_short_premium: bool = True
@@ -68,6 +80,9 @@ class AutoConfig:
 
     # trading guardrails
     max_open_positions: int = 5
+    # one strategy can't fill every slot: open positions of the same strategy
+    # (across all its promoted configs) are capped here. 0 = no cap.
+    max_open_per_strategy: int = 2
     max_opens_per_cycle: int = 2
     ticker_cooldown_hr: float = 24.0
     profit_target: float = 0.50          # fraction of max profit to capture
@@ -128,6 +143,10 @@ def _env_config() -> AutoConfig:
     cfg.daily_loss_limit_frac = _num("AUTO_DAY_LOSS_FRAC", cfg.daily_loss_limit_frac, float)
     cfg.min_holdout_score = _num("AUTO_MIN_HOLDOUT", cfg.min_holdout_score, float)
     cfg.max_open_positions = _num("AUTO_MAX_OPEN", cfg.max_open_positions, int)
+    cfg.max_open_per_strategy = _num("AUTO_MAX_PER_STRATEGY", cfg.max_open_per_strategy, int)
+    cfg.require_positive_oos_return = _flag("AUTO_REQUIRE_OOS_RETURN",
+                                            cfg.require_positive_oos_return)
+    cfg.retest_days = _num("AUTO_RETEST_DAYS", cfg.retest_days, float)
     return cfg
 
 
@@ -458,13 +477,23 @@ class AutoPilot:
                 self._save()
                 return None
 
-            strategies = sorted(STRATEGIES)
-            cursor = int(self._state["research_cursor"])
-            strategy = strategies[cursor % len(strategies)]
-            n = max(1, self.cfg.research_batch_tickers)
-            t0 = (cursor // len(strategies)) * n % max(1, len(universe))
-            batch = (universe + universe)[t0:t0 + n][: len(universe)]
-            self._state["research_cursor"] = cursor + 1
+            retest = self._retest_due(now, STRATEGIES)
+            if retest is not None:
+                # weekly re-validation of a promoted config on its own tickers.
+                # Stamped up front so a failure can never re-queue it in a loop;
+                # the sweep cursor doesn't move, so sweep progress stays exact.
+                strategy, batch = retest["strategy"], list(retest["tickers"])
+                retest_id: Optional[str] = retest["id"]
+                retest["last_retest"] = now.isoformat()
+            else:
+                strategies = sorted(STRATEGIES)
+                cursor = int(self._state["research_cursor"])
+                strategy = strategies[cursor % len(strategies)]
+                n = max(1, self.cfg.research_batch_tickers)
+                t0 = (cursor // len(strategies)) * n % max(1, len(universe))
+                batch = (universe + universe)[t0:t0 + n][: len(universe)]
+                self._state["research_cursor"] = cursor + 1
+                retest_id = None
             self._state["last_research"] = now.isoformat()
 
             # history window: last lookback_days ending at the latest date
@@ -476,8 +505,8 @@ class AutoPilot:
                 return None
             end = all_dates[-1]
             start = max(all_dates[0], end - timedelta(days=self.cfg.lookback_days))
-            self._log("research", f"learning {strategy} on {','.join(batch)} "
-                                  f"({start} -> {end})")
+            self._log("research", f"{'re-testing' if retest_id else 'learning'} "
+                                  f"{strategy} on {','.join(batch)} ({start} -> {end})")
             started = self.now_fn()
             # arm live telemetry for the engine view
             self._research_live = {
@@ -536,15 +565,48 @@ class AutoPilot:
             reasons.append(f"trades={h_trades}<{self.cfg.min_holdout_trades}")
         if h_dd is not None and abs(h_dd) > self.cfg.max_holdout_drawdown:
             reasons.append(f"maxdd={h_dd}")
+        best = (result or {}).get("best")
+        if self.cfg.require_positive_oos_return and isinstance(best, dict):
+            oos_ret = best.get("total_return")
+            if not (isinstance(oos_ret, (int, float)) and oos_ret > 0):
+                reasons.append("oos_return=" + (f"{oos_ret:.4f}"
+                               if isinstance(oos_ret, (int, float)) else "None"))
         if reasons:
+            why = ", ".join(reasons)
             with self._lock:
                 if self._research_last:
                     self._research_last["verdict"] = (
-                        "rejected: " + ", ".join(reasons))
-                self._log("research", f"{strategy}: NOT promoted "
-                                      f"({', '.join(reasons)})")
+                        ("re-test failed: " if retest_id else "rejected: ") + why)
+                if retest_id:
+                    self._log("research", f"{strategy}: re-test FAILED ({why})")
+                    self._bench(retest_id, f"failed its weekly re-test on fresh data ({why})")
+                else:
+                    self._log("research", f"{strategy}: NOT promoted ({why})")
                 self._save()
             return None
+
+        if retest_id:  # still clears the bar on fresh data: refresh it in place
+            h_ret = round(float(h_return), 4) if h_return is not None else None
+            with self._lock:
+                cfgp = next((p for p in self._state["promoted"]
+                             if p["id"] == retest_id), None)
+                if cfgp is not None:
+                    cfgp["params"] = (result or {}).get("best_params") or cfgp.get("params") or {}
+                    cfgp["holdout_score"] = round(float(score), 4)
+                    cfgp["holdout_return"] = h_ret
+                    cfgp["last_retest"] = now.isoformat()
+                    try:
+                        from ..journal import get_ledger
+                        get_ledger(self._state_path.parent / "ledger.db").record_promotion(
+                            ts=now.isoformat(), action="revalidated", config=cfgp)
+                    except Exception:  # noqa: BLE001
+                        pass
+                if self._research_last:
+                    self._research_last["verdict"] = "re-test passed"
+                self._log("research", f"{strategy} on {','.join(batch)}: re-test passed "
+                                      f"(holdout={round(float(score), 4)} ret={h_ret})")
+                self._save()
+            return cfgp
 
         entry = {
             "id": f"{strategy}@{now.strftime('%Y%m%d%H%M%S')}",
@@ -564,7 +626,10 @@ class AutoPilot:
                         if not (p["strategy"] == strategy
                                 and set(p["tickers"]) == set(batch))]
             promoted.append(entry)
-            promoted.sort(key=lambda p: p["holdout_score"], reverse=True)
+            # active configs first, so benched/demoted ones are what the cap
+            # drops — never a fresh promotion squeezed out by a benched one
+            promoted.sort(key=lambda p: (bool(p.get("active", True)), p["holdout_score"]),
+                          reverse=True)
             self._state["promoted"] = promoted[: self.cfg.max_promoted]
             if self._research_last:
                 self._research_last["verdict"] = "promoted"
@@ -696,6 +761,10 @@ class AutoPilot:
         held = {p.ticker.upper() for p in open_positions}
         shims = [_RiskShim(p, self._state["managed"].get(self._pos_key(p)))
                  for p in open_positions]
+        # concentration cap: open positions per strategy, across all of that
+        # strategy's configs (two long-put configs are still one bearish bet)
+        cap = int(self.cfg.max_open_per_strategy or 0)
+        per_strategy = Counter(p.spec_name for p in open_positions)
 
         for config in [p for p in self._state["promoted"] if p.get("active")]:
             if opens_left <= 0:
@@ -705,6 +774,8 @@ class AutoPilot:
                 continue
             for tk in config["tickers"]:
                 if opens_left <= 0:
+                    break
+                if cap > 0 and per_strategy[config["strategy"]] >= cap:
                     break
                 tku = tk.upper()
                 if tku in held or self._on_cooldown(tku, now):
@@ -753,6 +824,7 @@ class AutoPilot:
                 self._state["last_opened"][tku] = now.isoformat()
                 held.add(tku)
                 shims.append(_RiskShim(pos, m))
+                per_strategy[config["strategy"]] += 1
                 opens_left -= 1
                 self._log("open", f"{tku} {spec.name} x{qty} "
                                   f"(risk ${unit_risk * qty:,.0f}, "
@@ -853,6 +925,39 @@ class AutoPilot:
                     pass
                 self._log("demote", f"{cfgp['strategy']} demoted — {reason} "
                                     f"(realized {rz:+.2f})")
+            return
+
+    def _retest_due(self, now: datetime, strategies) -> Optional[dict]:
+        """The active promoted config most overdue for its re-test (every
+        ``retest_days``, counted from promotion or its last re-test), or None.
+        Caller holds the lock."""
+        days = float(self.cfg.retest_days or 0)
+        if days <= 0:
+            return None
+        due = [p for p in self._state["promoted"]
+               if p.get("active", True) and p.get("strategy") in strategies
+               and self._due(p.get("last_retest") or p.get("promoted_at"),
+                             timedelta(days=days), now)]
+        if not due:
+            return None
+        return min(due, key=lambda p: str(p.get("last_retest") or p.get("promoted_at") or ""))
+
+    def _bench(self, config_id: str, why: str) -> None:
+        """Deactivate one promoted config: it opens nothing new, while positions
+        it already holds keep being managed to their normal exits. Caller holds
+        the lock."""
+        for cfgp in self._state["promoted"]:
+            if cfgp["id"] != config_id or not cfgp.get("active", True):
+                continue
+            cfgp["active"] = False
+            try:
+                from ..journal import get_ledger
+                get_ledger(self._state_path.parent / "ledger.db").record_promotion(
+                    ts=self.now_fn().isoformat(), action="demoted", config=cfgp)
+            except Exception:  # noqa: BLE001
+                pass
+            self._log("demote", f"{cfgp['strategy']} on {','.join(cfgp['tickers'])} "
+                                f"benched — {why}")
             return
 
     def reactivate_configs(self, strategy: Optional[str] = None) -> dict:
