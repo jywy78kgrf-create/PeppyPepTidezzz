@@ -102,6 +102,79 @@ def test_iv30_from_a_live_chain():
     assert got[0] == pytest.approx(0.30) and got[1] == pytest.approx(100.0)
 
 
+# Real Alpha Vantage rows (strike, type, bid, ask, IV) near the money. Before
+# ~2010 AV's history has real prices but placeholder IVs (1.488%...), sometimes
+# only near the money - IWM on 2009-12-01 is such a day; QQQ on 2011-04-01 is
+# a normal one (its placeholder rows are deep in the money, unused).
+_IWM_2009_12_01 = (59.08, 18, [
+    (53, "C", 6.18, 6.28, 0.38560), (53, "P", 0.17, 0.19, 0.35633),
+    (54, "C", 5.28, 5.38, 0.37584), (54, "P", 0.24, 0.25, 0.33682),
+    (55, "C", 4.35, 4.45, 0.33682), (55, "P", 0.33, 0.34, 0.31731),
+    (56, "C", 3.50, 3.58, 0.31731), (56, "P", 0.47, 0.50, 0.29780),
+    (57, "C", 2.72, 2.77, 0.01488), (57, "P", 0.66, 0.68, 0.08317),
+    (58, "C", 2.00, 2.04, 0.01488), (58, "P", 0.93, 0.96, 0.04415),
+    (59, "C", 1.39, 1.42, 0.01488), (59, "P", 1.32, 1.34, 0.01488),
+    (60, "C", 0.89, 0.90, 0.04415), (60, "P", 1.80, 1.84, 0.01488),
+    (61, "C", 0.52, 0.55, 0.07341), (61, "P", 2.43, 2.48, 0.01488),
+    (62, "C", 0.28, 0.30, 0.11244), (62, "P", 3.15, 3.25, 0.01488),
+    (63, "C", 0.14, 0.16, 0.13195), (64, "C", 0.07, 0.09, 0.16122)])
+_QQQ_2011_04_01 = (57.47, 15, [
+    (44, "C", 13.36, 13.56, 0.01488), (48, "C", 9.34, 9.56, 0.01488),
+    (52, "C", 5.50, 5.55, 0.29780), (52, "P", 0.04, 0.05, 0.26853),
+    (53, "C", 4.52, 4.58, 0.26853), (53, "P", 0.07, 0.08, 0.25877),
+    (54, "C", 3.55, 3.61, 0.22951), (54, "P", 0.11, 0.11, 0.22951),
+    (55, "C", 2.64, 2.66, 0.21000), (55, "P", 0.17, 0.18, 0.20024),
+    (56, "C", 1.77, 1.78, 0.18073), (56, "P", 0.30, 0.31, 0.18073),
+    (57, "C", 1.02, 1.03, 0.16122), (57, "P", 0.55, 0.56, 0.17097),
+    (58, "C", 0.46, 0.47, 0.15146), (58, "P", 0.98, 1.00, 0.15146),
+    (59, "C", 0.14, 0.15, 0.14170), (59, "P", 1.67, 1.68, 0.13195),
+    (60, "C", 0.03, 0.04, 0.13195), (60, "P", 2.56, 2.58, 0.13195)])
+
+
+def _arrays(chain):
+    spot, dte, rows = chain
+    k = np.array([r[0] for r in rows], float)
+    return (np.full(k.size, float(dte)), k, np.array([r[4] for r in rows]), spot,
+            np.array([r[2] for r in rows]), np.array([r[3] for r in rows]),
+            np.array([r[1] == "C" for r in rows]))
+
+
+def test_price_check_rejects_placeholder_ivs():
+    dte, k, iv, spot, bid, ask, call = _arrays(_IWM_2009_12_01)
+    assert ivhist.iv_matches_prices(dte, k, iv, spot, bid, ask, call) is False
+    assert atm_iv30(dte, k, iv, spot, bid, ask, call) is None
+    assert atm_iv30(dte, k, iv, spot, bid) < 0.02      # what it would have stored
+
+
+def test_price_check_passes_a_real_day():
+    dte, k, iv, spot, bid, ask, call = _arrays(_QQQ_2011_04_01)
+    assert ivhist.iv_matches_prices(dte, k, iv, spot, bid, ask, call) is True
+    assert atm_iv30(dte, k, iv, spot, bid, ask, call) == pytest.approx(0.159, abs=0.002)
+
+
+def test_build_skips_days_whose_ivs_fail_the_price_check(tmp_path):
+    from optdesk.quant.greeks import bs_price
+    chains = tmp_path / "chains"
+    chains.mkdir()
+    rows = []
+    for d, quoted_iv in ((date(2026, 6, 1), 0.25), (date(2026, 6, 2), 0.0149)):
+        for exp_days in (20, 40):
+            for k in (90.0, 95.0, 100.0, 105.0, 110.0):
+                for kind in (OptionType.CALL, OptionType.PUT):
+                    px = bs_price(100.0, k, exp_days / 365, 0.02, 0.25, kind)  # real prices
+                    rows.append({"asof": pd.Timestamp(d),
+                                 "expiry": pd.Timestamp(d + timedelta(days=exp_days)),
+                                 "strike": k, "option_type": kind.value,
+                                 "bid": round(px * 0.98, 2), "ask": round(px * 1.02 + 0.01, 2),
+                                 "implied_volatility": quoted_iv, "underlying_close": 100.0})
+    pd.DataFrame(rows).to_parquet(chains / "AAA.parquet", index=False)
+    out = tmp_path / "iv30.parquet"
+    assert ivhist.build(chains, out, log=lambda m: None)["added"] == 1
+    df = pd.read_parquet(out)
+    assert df["date"].tolist() == ["2026-06-01"]
+    assert df["iv30"].iloc[0] == pytest.approx(0.25, abs=1e-6)
+
+
 # --------------------------------------------------------------------------- #
 # IV history: build from the chain store, read back without lookahead
 # --------------------------------------------------------------------------- #

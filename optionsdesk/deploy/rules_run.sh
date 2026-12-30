@@ -8,11 +8,16 @@
 #   tail -5 /root/optionsdesk/data/rules-run.log          # progress
 #
 # Steps (each resumable; a re-run skips work already done):
-#   1. backfill SPY/IWM/QQQ option chains + prices from 2019 so the screen
-#      covers the 2020 crash (only tickers already in the chain store)
+#   1. backfill SPY/IWM option chains + prices from 2010 and QQQ from April
+#      2011 (its first months under that name), so the screen covers the 2010
+#      flash crash, the 2011 downgrade, 2015-16, Feb 2018 and 2020 (only
+#      tickers already in the chain store). Alpha Vantage's IVs before ~2010
+#      are placeholders; the IV-history build drops any day whose IVs don't
+#      match its option prices.
 #   2. build/extend the 30-day IV history from every stored chain
 #   3. run the safety screen and ping ntfy with each rule's verdict
 # Skip the backfill on a re-run:  SKIP_BACKFILL=1 sh deploy/rules_run.sh --bg
+# Other ranges: BACKFILL="SPY:2015-01-02 IWM,QQQ:2016-01-04" sh deploy/rules_run.sh --bg
 # ntfy topic: NTFY_TOPIC in /root/optionsdesk/.env (kept out of git).
 set -u
 SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
@@ -21,8 +26,7 @@ LOG="$DIR/data/rules-run.log"
 NTFY_TOPIC="${NTFY_TOPIC:-$(sed -n 's/^NTFY_TOPIC=//p' "$DIR/.env" 2>/dev/null | tail -1 | tr -d "\"'")}"
 TOPIC="https://ntfy.sh/${NTFY_TOPIC}"
 RUN="docker compose exec -T backend python -m"
-BACKFILL_START="${BACKFILL_START:-2019-01-02}"
-BACKFILL_TICKERS="${BACKFILL_TICKERS:-SPY,IWM,QQQ}"
+BACKFILL="${BACKFILL:-SPY,IWM:2010-01-04 QQQ:2011-04-01}"   # tickers:first-day ...
 cd "$DIR" || exit 1
 
 if [ "${1:-}" = "--bg" ]; then
@@ -41,9 +45,13 @@ stop() {
 
 echo "== rules run start $(ts)" > "$LOG"
 if [ "${SKIP_BACKFILL:-0}" != "1" ]; then
-  echo "== backfill $BACKFILL_TICKERS from $BACKFILL_START $(ts)" >> "$LOG"
-  $RUN optdesk.data.refresh_av --tickers "$BACKFILL_TICKERS" --start "$BACKFILL_START" \
-    --existing-only >> "$LOG" 2>&1 || stop backfill $?
+  for item in $BACKFILL; do
+    tks="${item%%:*}"
+    start="${item#*:}"
+    echo "== backfill $tks from $start $(ts)" >> "$LOG"
+    $RUN optdesk.data.refresh_av --tickers "$tks" --start "$start" \
+      --existing-only >> "$LOG" 2>&1 || stop "backfill $tks" $?
+  done
 fi
 echo "== IV history $(ts)" >> "$LOG"
 $RUN optdesk.rules.ivhist >> "$LOG" 2>&1 || stop "IV history" $?

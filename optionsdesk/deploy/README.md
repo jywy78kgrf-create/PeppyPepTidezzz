@@ -211,10 +211,12 @@ store's last date, so the store must keep up:
 that trade from today's data instead of a backtest search, in 4 slots of their
 own. A historical screen can only veto them:
 
-1. `cd /root/optionsdesk && sh deploy/rules_run.sh --bg` backfills SPY/IWM/QQQ
-   from 2019 (the 2020 crash), builds the 30-day IV history, runs the screen,
-   and pings ntfy with each rule's verdict. Progress: `tail -5 data/rules-run.log`
-   (results: `data/derived/rules_screen.json`, and in `atlas_status.sh`).
+1. `cd /root/optionsdesk && sh deploy/rules_run.sh --bg` backfills SPY/IWM
+   from 2010 and QQQ from April 2011 (the 2010 flash crash, 2011 downgrade,
+   2015-16, Feb 2018 and the 2020 crash; several hours of Alpha Vantage calls),
+   builds the 30-day IV history, runs the screen, and pings ntfy with each
+   rule's verdict. Progress: `tail -5 data/rules-run.log` (results:
+   `data/derived/rules_screen.json`, and in `atlas_status.sh`).
 2. Only for rules that PASSED: `AUTO_RULES=R1,R3` (say) in `.env`, then
    `docker compose up -d`. Remove them from the list to stop; open positions
    are still managed to their exits.

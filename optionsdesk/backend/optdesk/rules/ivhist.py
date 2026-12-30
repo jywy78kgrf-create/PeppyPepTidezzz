@@ -14,6 +14,12 @@ IV30 method: for the two expiries bracketing 30 days (>= 7 DTE), take the ATM
 IV (call/put IVs averaged per strike, interpolated in strike to the spot), then
 interpolate in total variance (sigma^2 * T) to exactly 30 days. With only one
 side available, that expiry's ATM IV is used as is.
+
+Price check: Alpha Vantage's older history has real prices but placeholder IVs
+and greeks (before about Dec 2009 IV sits at ~1.5% even in the 2008 crash). So
+a day counts only if the quoted IVs reprice its near-the-money out-of-the-money
+options (Black-Scholes, median of model/mid within 0.5x-2x); placeholder IVs
+miss by an order of magnitude.
 """
 from __future__ import annotations
 
@@ -35,6 +41,10 @@ IV30_PATH = DERIVED_DIR / "iv30.parquet"
 TARGET_DAYS = 30
 MIN_DTE = 7
 COLUMNS = ["ticker", "date", "iv30", "spot"]
+CHECK_RATIO = (0.5, 2.0)    # model price at the quoted IV / quoted mid (median)
+CHECK_BAND = 0.10           # out-of-the-money quotes within 10% of the spot
+CHECK_MIN_MID = 0.05        # ignore penny quotes (relative errors explode)
+CHECK_RATE = 0.02
 
 Log = Callable[[str], None]
 
@@ -62,12 +72,45 @@ def _atm_at(strike: np.ndarray, iv: np.ndarray, spot: float) -> Optional[float]:
     return float(ivk[np.argmin(np.abs(ks - spot))])
 
 
+def _bs_price(S: float, K: np.ndarray, T: np.ndarray, r: float, sigma: np.ndarray,
+              is_call: np.ndarray) -> np.ndarray:
+    """Black-Scholes price, vectorised (no dividends)."""
+    from scipy.special import ndtr
+    st = sigma * np.sqrt(T)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        d1 = (np.log(S / K) + (r + 0.5 * sigma * sigma) * T) / st
+    d2 = d1 - st
+    disc = np.exp(-r * T)
+    call = S * ndtr(d1) - K * disc * ndtr(d2)
+    put = K * disc * ndtr(-d2) - S * ndtr(-d1)
+    return np.where(is_call, call, put)
+
+
+def iv_matches_prices(dte: np.ndarray, strike: np.ndarray, iv: np.ndarray,
+                      spot: float, bid: np.ndarray, ask: np.ndarray,
+                      is_call: np.ndarray) -> Optional[bool]:
+    """Do the quoted IVs reprice the near-the-money OTM options? None when there
+    are too few usable quotes to tell."""
+    mid = 0.5 * (bid + ask)
+    otm = np.where(is_call, strike >= spot, strike <= spot)
+    m = (otm & (np.abs(strike / spot - 1.0) <= CHECK_BAND) & (bid > 0) & (ask > 0)
+         & (mid >= CHECK_MIN_MID) & (dte > 0))
+    if m.sum() < 2:
+        return None
+    model = _bs_price(spot, strike[m], dte[m] / 365.0, CHECK_RATE, iv[m], is_call[m])
+    ratio = float(np.median(model / mid[m]))
+    return CHECK_RATIO[0] <= ratio <= CHECK_RATIO[1]
+
+
 def atm_iv30(dte: np.ndarray, strike: np.ndarray, iv: np.ndarray,
-             spot: float, bid: Optional[np.ndarray] = None) -> Optional[float]:
+             spot: float, bid: Optional[np.ndarray] = None,
+             ask: Optional[np.ndarray] = None,
+             is_call: Optional[np.ndarray] = None) -> Optional[float]:
     """30-day ATM implied vol for one day from aligned per-contract arrays.
 
     ``iv`` may be decimal (0.25) or percent (25.0) — values above 3 are read as
-    percent, the same rule the chain loader uses."""
+    percent, the same rule the chain loader uses. With ``bid``/``ask``/
+    ``is_call`` the day must also pass the price check (None if it fails)."""
     if not spot or spot <= 0 or not np.isfinite(spot):
         return None
     dte = np.asarray(dte, dtype=float)
@@ -77,13 +120,23 @@ def atm_iv30(dte: np.ndarray, strike: np.ndarray, iv: np.ndarray,
     ok = (np.isfinite(iv) & (iv > 0.01) & (iv < 5.0) & (dte >= MIN_DTE)
           & np.isfinite(strike) & (strike > 0))
     if bid is not None:
-        ok &= np.asarray(bid, dtype=float) > 0      # quotes with a real market
+        bid = np.asarray(bid, dtype=float)
+        ok &= bid > 0                               # quotes with a real market
     if not ok.any():
         return None
+    checkable = bid is not None and ask is not None and is_call is not None
+    if checkable:
+        ask_ok = np.asarray(ask, dtype=float)[ok]
+        call_ok = np.asarray(is_call, dtype=bool)[ok]
     dte, strike, iv = dte[ok], strike[ok], iv[ok]
     days = np.unique(dte)
     lo, hi = days[days <= TARGET_DAYS], days[days > TARGET_DAYS]
     picks = ([lo.max()] if lo.size else []) + ([hi.min()] if hi.size else [])
+    if checkable:
+        pk = np.isin(dte, picks)
+        if iv_matches_prices(dte[pk], strike[pk], iv[pk], spot, bid[ok][pk],
+                             ask_ok[pk], call_ok[pk]) is False:
+            return None                             # placeholder IVs: not a real day
     atm = {}
     for d in picks:
         m = dte == d
@@ -112,7 +165,10 @@ def iv30_from_quotes(quotes: Iterable) -> Optional[tuple[float, float]]:
     v = atm_iv30(np.array([(q.expiry - asof).days for q in qs]),
                  np.array([q.strike for q in qs]),
                  np.array([q.iv for q in qs]), spot,
-                 np.array([q.bid for q in qs]))
+                 np.array([q.bid for q in qs]),
+                 np.array([q.ask for q in qs]),
+                 np.array([str(getattr(q.kind, "value", q.kind)).upper().startswith("C")
+                           for q in qs]))
     return (v, spot) if v is not None else None
 
 
@@ -153,7 +209,8 @@ def ticker_rows(path: Path, ticker: str, have: set[str]) -> list[dict]:
     need = ["asof", "expiry", "strike", "implied_volatility", "underlying_close"]
     if any(c not in cmap for c in need):
         return []
-    cols = [cmap[c] for c in need] + ([cmap["bid"]] if "bid" in cmap else [])
+    extra = [c for c in ("bid", "ask", "option_type") if c in cmap]
+    cols = [cmap[c] for c in need] + [cmap[c] for c in extra]
     rows: list[dict] = []
     for i, day in _group_days(pf, cmap["asof"]):
         if day is not None and day in have:
@@ -173,7 +230,11 @@ def ticker_rows(path: Path, ticker: str, have: set[str]) -> list[dict]:
                          pd.to_numeric(g["implied_volatility"], errors="coerce").to_numpy(),
                          spot,
                          pd.to_numeric(g["bid"], errors="coerce").to_numpy()
-                         if "bid" in g else None)
+                         if "bid" in g else None,
+                         pd.to_numeric(g["ask"], errors="coerce").to_numpy()
+                         if "ask" in g else None,
+                         g["option_type"].astype(str).str.upper().str.startswith("C").to_numpy()
+                         if "option_type" in g else None)
             if v is not None:
                 rows.append({"ticker": ticker, "date": d, "iv30": round(v, 6),
                              "spot": round(spot, 4)})

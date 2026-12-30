@@ -173,9 +173,10 @@ measures — the same inputs the screen tested — and every candidate is
 re-checked against the **live** chain's IV before it opens.
 
 - **Safety screen, veto only** (`python -m optdesk.rules.screen`): each rule
-  runs through the backtester on the stored chains (2019 onward for the index
-  ETFs) and must show ≥ 30 trades, a non-negative return, max drawdown no worse
-  than −20%, and no trade worse than −3R. Results: `data/derived/rules_screen.json`.
+  runs through the backtester on the stored chains (from 2010 for SPY/IWM and
+  April 2011 for QQQ) and must show ≥ 30 trades, a non-negative return, max
+  drawdown no worse than −20%, and no trade worse than −3R. Results:
+  `data/derived/rules_screen.json`.
 - **Off by default**: list the rules that passed in `AUTO_RULES` (e.g. `R1,R3`).
 - **Its own book**: 4 slots (`AUTO_RULES_MAX_OPEN`), at most 2 per rule, 8% of
   equity at risk in total; rules take turns until each has a live record, then
@@ -185,7 +186,9 @@ re-checked against the **live** chain's IV before it opens.
   that must pass the screen again.
 
 The IV history (`data/derived/iv30.parquet`) is built by
-`python -m optdesk.rules.ivhist` and extended by the nightly top-up.
+`python -m optdesk.rules.ivhist` and extended by the nightly top-up. A day
+counts only if its quoted IVs reprice its near-the-money options: Alpha
+Vantage's history before about 2010 has real prices but placeholder IVs.
 
 API: `GET /api/auto/status` (includes the sleeve under `rules`),
 `POST /api/auto/enable|disable`, `GET /api/auto/activity`. The pilot only ever
